@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-26.04
+    container:
+      image: docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang make binutils libc6-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build & test
+        run: |
+          make CC=clang SIMD_DISPATCH=1 all test test-dispatch
+          ./build/quincet --backend
+      - name: Require the x86-64 baseline ISA level
+        run: |
+          readelf -n build/quincet | tee notes.txt
+          grep -q 'x86 ISA needed: x86-64-baseline$' notes.txt
+      - name: Package tarball
+        run: |
+          mkdir -p stage/quincet-linux-x86_64
+          cp build/quincet include/quincet.h LICENSE-MIT LICENSE-APACHE stage/quincet-linux-x86_64/
+          tar -czf quincet-linux-x86_64.tar.gz -C stage quincet-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-x86_64
+          path: quincet-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (arm64)
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build & test
+        run: make CC=clang all test
+      - name: Package tarball
+        run: |
+          mkdir -p stage/quincet-macos-arm64
+          cp build/quincet include/quincet.h LICENSE-MIT LICENSE-APACHE stage/quincet-macos-arm64/
+          tar -czf quincet-macos-arm64.tar.gz -C stage quincet-macos-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos-arm64
+          path: quincet-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure, build & test
+        run: |
+          cmake -B build -A x64 -T ClangCL -DQUINCET_CLI_DISPATCH=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ctest --test-dir build --output-on-failure -C Release
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage\quincet-windows-x86_64 | Out-Null
+          Copy-Item build\Release\quincet.exe, include\quincet.h, LICENSE-MIT, LICENSE-APACHE stage\quincet-windows-x86_64\
+          Compress-Archive -Path stage\quincet-windows-x86_64 -DestinationPath quincet-windows-x86_64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-x86_64
+          path: quincet-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish-header:
+    name: Package Single-Header (quincet.h)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-single-header
+          path: include/quincet.h
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows, publish-header]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Required to create the GitHub Release and upload artifacts
+      id-token: write # Required by actions/attest-build-provenance to sign SLSA provenance
+      attestations: write # Required to publish build provenance attestations
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum quincet.h quincet-*.tar.gz quincet-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        if: ${{ github.event.repository.private == false }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/quincet.h
+            release-assets/quincet-*.tar.gz
+            release-assets/quincet-*.zip
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          gh release create "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG_NAME" \
+            --generate-notes \
+            quincet.h quincet-*.tar.gz quincet-*.zip SHA256SUMS.txt

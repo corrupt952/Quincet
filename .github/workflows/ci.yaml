@@ -1,0 +1,275 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static-analysis:
+    name: Static Analysis (cppcheck)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
+      - name: Run cppcheck
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --error-exitcode=1 --inline-suppr --std=c11 --check-level=exhaustive
+          -I include include/ src/quincet_cli.c src/quincet_codec.c
+      - name: Run cppcheck (x86-64 dispatcher)
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --error-exitcode=1 --inline-suppr --std=c11 --check-level=exhaustive
+          -D__x86_64__ -I include src/quincet_dispatch.c
+
+  test-unix:
+    name: Test Unix (${{ matrix.os }} / ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            cc: clang
+          - os: ubuntu-26.04
+            cc: gcc
+          - os: ubuntu-26.04
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build CLI & run unit tests
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" all test
+      - name: Run ASan + UBSan suite
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-san
+      - name: Verify AVX2 vs Scalar bit-exact stream hash (Linux)
+        if: ${{ matrix.os == 'ubuntu-26.04' }}
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: |
+          "$CC_BIN" -O3 -std=c11 -mavx2 -mbmi2 -Wall -Wextra -Werror -Iinclude tests/test_quincet.c -o build/test_quincet_avx2 -lm
+          avx2_out="$(./build/test_quincet_avx2)"
+          scalar_out="$(./build/test_quincet_scalar)"
+          echo "$avx2_out"
+          echo "$scalar_out"
+          avx2_hash="$(printf '%s\n' "$avx2_out" | sed -n 's/.*stream_hash=\([0-9a-f]\{16\}\).*/\1/p')"
+          scalar_hash="$(printf '%s\n' "$scalar_out" | sed -n 's/.*stream_hash=\([0-9a-f]\{16\}\).*/\1/p')"
+          expected="6c3e76df6d435cb4"
+          test "$avx2_hash" = "$scalar_hash"
+          test "$avx2_hash" = "$expected"
+      - name: Verify NEON vs Scalar bit-exact stream hash (macOS)
+        if: ${{ matrix.os == 'macos-26' }}
+        run: |
+          neon_out="$(./build/test_quincet)"
+          scalar_out="$(./build/test_quincet_scalar)"
+          echo "$neon_out"
+          echo "$scalar_out"
+          neon_hash="$(printf '%s\n' "$neon_out" | sed -n 's/.*stream_hash=\([0-9a-f]\{16\}\).*/\1/p')"
+          scalar_hash="$(printf '%s\n' "$scalar_out" | sed -n 's/.*stream_hash=\([0-9a-f]\{16\}\).*/\1/p')"
+          expected="6c3e76df6d435cb4"
+          test "$neon_hash" = "$scalar_hash"
+          test "$neon_hash" = "$expected"
+      - name: CLI E2E smoke test (encode, info, decode, crop)
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          python3 - "$tmpdir" << 'EOF'
+          import os, sys
+          d = sys.argv[1]
+          w, h = 73, 51
+          px = bytearray(w * h * 3)
+          for y in range(h):
+              for x in range(w):
+                  i = (y * w + x) * 3
+                  px[i] = (x * 7 + y * 3) & 255
+                  px[i + 1] = (x * 5 ^ y * 11) & 255
+                  px[i + 2] = (x + y * 13) & 255
+          with open(os.path.join(d, "in.ppm"), "wb") as f:
+              f.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
+              f.write(px)
+          cx, cy, cw, ch = 13, 17, 41, 29
+          crop = bytearray()
+          for y in range(cy, cy + ch):
+              start = (y * w + cx) * 3
+              crop.extend(px[start:start + cw * 3])
+          with open(os.path.join(d, "crop_ref.ppm"), "wb") as f:
+              f.write(f"P6\n{cw} {ch}\n255\n".encode("ascii"))
+              f.write(crop)
+          EOF
+          ./build/quincet encode "$tmpdir/in.ppm" "$tmpdir/out.qnc"
+          ./build/quincet info "$tmpdir/out.qnc"
+          ./build/quincet decode "$tmpdir/out.qnc" "$tmpdir/dec.ppm"
+          cmp "$tmpdir/in.ppm" "$tmpdir/dec.ppm"
+          ./build/quincet crop "$tmpdir/out.qnc" 13 17 41 29 "$tmpdir/crop.ppm"
+          cmp "$tmpdir/crop_ref.ppm" "$tmpdir/crop.ppm"
+      - name: Verify C++11 single-header compatibility
+        run: |
+          c++ -std=c++11 -O2 -Wall -Wextra -Wpedantic -Iinclude -x c++ - -o build/test_quincet_cpp11 -lm << 'EOF'
+          #define QUINCET_IMPLEMENTATION
+          #include "quincet.h"
+          #include <cassert>
+          #include <cstring>
+          #include <vector>
+
+          int main() {
+              const int w = 64, h = 64, ch = 3, bd = 8;
+              std::vector<uint8_t> raw(w * h * ch);
+              for (size_t i = 0; i < raw.size(); i++) raw[i] = static_cast<uint8_t>((i * 7) & 0xFF);
+              size_t cap = quincet_max_compressed_size(w, h, ch, bd);
+              std::vector<uint8_t> comp(cap);
+              QuincetStats st;
+              size_t sz = quincet_encode(raw.data(), w, h, ch, bd, comp.data(), cap, &st);
+              assert(sz > 0);
+              QuincetInfo info;
+              assert(quincet_get_info(comp.data(), sz, &info) == 0);
+              assert(info.width == w && info.height == h && info.channels == ch && info.bit_depth == bd);
+              std::vector<uint8_t> dec(w * h * ch, 0);
+              assert(quincet_decode(comp.data(), sz, dec.data(), dec.size()) == 0);
+              assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
+              return 0;
+          }
+          EOF
+          ./build/test_quincet_cpp11
+
+  test-dispatch:
+    name: Test x86-64 CLI dispatch (${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare AVX2 and baseline streams
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: |
+          make CC="$CC_BIN" SIMD_DISPATCH=1 test-dispatch
+          flags=" $(grep -m1 '^flags' /proc/cpuinfo) "
+          expected=AVX2
+          for f in avx2 bmi1 bmi2 fma f16c movbe abm popcnt lahf_lm xsave; do
+            case "$flags" in *" $f "*) ;; *) expected=SCALAR; echo "::notice::runner lacks $f, expecting SCALAR";; esac
+          done
+          test "$(./build/quincet --backend)" = "$expected"
+      - name: Force the baseline codec
+        env:
+          CC_BIN: ${{ matrix.cc }}
+          QUINCET_FORCE_BASELINE: "1"
+        run: |
+          make CC="$CC_BIN" SIMD_DISPATCH=1 test-dispatch
+          test "$(./build/quincet --backend)" = SCALAR
+
+  test-cross:
+    name: Test cross targets (qemu)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cross compilers and qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user clang
+      - name: ARMv7 NEON build runs the scalar backend
+        run: |
+          arm-linux-gnueabihf-gcc -O2 -std=c11 -march=armv7-a -mfpu=neon -mfloat-abi=hard \
+            -Wall -Wextra -Werror -Iinclude tests/test_quincet.c -o build-armv7 -lm
+          out="$(qemu-arm -L /usr/arm-linux-gnueabihf ./build-armv7)"
+          echo "$out"
+          case "$out" in *"backend=SCALAR, stream_hash=6c3e76df6d435cb4"*) ;; *) exit 1;; esac
+      - name: AArch64 build runs the NEON backend
+        run: |
+          aarch64-linux-gnu-gcc -O2 -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_quincet.c -o build-a64 -lm
+          out="$(qemu-aarch64 -L /usr/aarch64-linux-gnu ./build-a64)"
+          echo "$out"
+          case "$out" in *"backend=ARM64-NEON, stream_hash=6c3e76df6d435cb4"*) ;; *) exit 1;; esac
+      - name: Big-endian targets are rejected at compile time
+        run: |
+          for t in aarch64_be-linux-gnu aarch64-linux-gnu; do
+            clang -target "$t" -std=c11 -ffreestanding -Iinclude -E \
+              -DQUINCET_IMPLEMENTATION -x c include/quincet.h -o /dev/null 2> "$t.log" || true
+          done
+          grep -q "requires a little-endian target" aarch64_be-linux-gnu.log
+          ! grep -q "requires a little-endian target" aarch64-linux-gnu.log
+
+  test-i386:
+    name: Test 32-bit x86
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install multilib
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
+      - name: 32-bit x86 with AVX2 flags falls back to scalar
+        run: |
+          gcc -m32 -O2 -std=c11 -mavx2 -mbmi2 -Wall -Wextra -Werror -Iinclude tests/test_quincet.c -o build-i386 -lm
+          out="$(./build-i386)"
+          echo "$out"
+          case "$out" in *"backend=SCALAR, stream_hash=6c3e76df6d435cb4"*) ;; *) exit 1;; esac
+
+  test-cmake:
+    name: Test CMake (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release
+      - name: Test Windows x64 dispatch
+        if: ${{ matrix.os == 'windows-2025' }}
+        run: |
+          cmake -S . -B build-dispatch -A x64 -T ClangCL -DQUINCET_CLI_DISPATCH=ON
+          cmake --build build-dispatch --config Release
+          ctest --test-dir build-dispatch -C Release --output-on-failure
