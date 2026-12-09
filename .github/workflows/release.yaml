@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-unix:
+    name: Build Unix (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+            target: linux-x86_64
+            shlib: libranset.so
+          - os: macos-latest
+            cc: clang
+            target: macos-arm64
+            shlib: libranset.dylib
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build & test
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" all test
+      - name: Package tarball
+        env:
+          TARGET: ${{ matrix.target }}
+          SHLIB: ${{ matrix.shlib }}
+        run: |
+          mkdir -p "stage/ranset-${TARGET}"
+          cp build/ranset "build/${SHLIB}" include/ranset.h LICENSE "stage/ranset-${TARGET}/"
+          tar -czf "ranset-${TARGET}.tar.gz" -C stage "ranset-${TARGET}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: ranset-${{ matrix.target }}.tar.gz
+
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure, build & test
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ctest --test-dir build --output-on-failure -C Release
+      - name: Package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path stage\ranset-windows-x86_64 | Out-Null
+          Copy-Item build\Release\ranset.exe, build\Release\ranset.lib, include\ranset.h, LICENSE stage\ranset-windows-x86_64\
+          Compress-Archive -Path stage\ranset-windows-x86_64 -DestinationPath ranset-windows-x86_64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-windows-x86_64
+          path: ranset-windows-x86_64.zip
+
+  build-single-header:
+    name: Build Single-Header (ranset.h)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate & verify single-header ranset.h
+        run: make single-header
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-single-header
+          path: dist/ranset.h
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-unix, build-windows, build-single-header]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Required to create the GitHub Release and upload artifacts
+      id-token: write # Required by actions/attest-build-provenance to sign SLSA provenance
+      attestations: write # Required to publish build provenance attestations
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum ranset.h ranset-*.tar.gz ranset-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/ranset.h
+            release-assets/ranset-*.tar.gz
+            release-assets/ranset-*.zip
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          gh release create "$TAG_NAME" \
+            --title "$TAG_NAME" \
+            --generate-notes \
+            ranset.h ranset-*.tar.gz ranset-*.zip SHA256SUMS.txt

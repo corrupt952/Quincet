@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static-analysis:
+    name: Static Analysis (cppcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
+      - name: Run cppcheck
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --error-exitcode=1 --inline-suppr --std=c11
+          -I include include/ src/
+
+  test-unix:
+    name: Test Unix (${{ matrix.os }} / ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            cc: clang
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build CLI, shared library & run unit tests
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" all test
+      - name: Run ASan + UBSan suite
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-asan
+      - name: Run ThreadSanitizer suite
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-tsan
+      - name: Run CLI integration tests (ASan)
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-cli
+      - name: Verify single-header dist/ranset.h
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" single-header
+      - name: Verify C++11 header & single-header implementation compatibility
+        run: |
+          c++ -std=c++11 -Wall -Wextra -Wpedantic -Iinclude -x c++ -fsyntax-only - << 'EOF'
+          #include "ranset.h"
+          RWT_TLS int rwt_cpp_tls = 0;
+          RWT_ALIGN16 int rwt_cpp_aligned[4];
+          int main() { return rwt_cpp_tls + rwt_cpp_aligned[0]; }
+          EOF
+          c++ -std=c++11 -O2 -Wall -Wextra -Wpedantic -Idist -pthread -x c++ - -o build/test_single_header_cpp11 -lm -pthread << 'EOF'
+          #define RANSET_IMPLEMENTATION
+          #include "ranset.h"
+          #include <cassert>
+          #include <cstdlib>
+          int main() {
+            uint8_t px[64 * 64 * 3];
+            for (int i = 0; i < 64 * 64 * 3; i++) px[i] = static_cast<uint8_t>(i * 7);
+            rwt_image_t img = {64, 64, 3, 8, px, 0};
+            uint8_t *buf = nullptr;
+            size_t sz = 0;
+            assert(rwt_encode(&img, nullptr, &buf, &sz) == RWT_OK);
+            rwt_image_t dec;
+            assert(rwt_decode(buf, sz, nullptr, &dec) == RWT_OK);
+            assert(dec.width == 64 && dec.height == 64);
+            rwt_image_free(&dec);
+            std::free(buf);
+            return 0;
+          }
+          EOF
+          ./build/test_single_header_cpp11
+      - name: Compile-check Metal hybrid benchmark example (macOS)
+        if: matrix.os == 'macos-latest'
+        run: >
+          clang -O3 -Wall -Wextra -Iinclude -fobjc-arc
+          src/entropy.c src/transform.c src/container.c src/codec.c
+          examples/metal_hybrid_bench.m
+          -framework Metal -framework Foundation -lm -pthread
+          -o build/metal_hybrid_bench
+
+  test-cmake:
+    name: Test CMake (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release
