@@ -65,7 +65,7 @@ $(TEST_SCAL): tests/test_quincet.c include/quincet.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -DQUINCET_NO_SIMD $(INC) tests/test_quincet.c -o $@ $(LDFLAGS)
 
 $(TEST_SAN): tests/test_quincet.c include/quincet.h | $(BUILD_DIR)
-	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer $(INC) tests/test_quincet.c -o $@ $(LDFLAGS)
+	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer $(INC) tests/test_quincet.c -o $@ $(LDFLAGS)
 
 test: $(TEST_BIN) $(TEST_SCAL)
 	./$(TEST_BIN)

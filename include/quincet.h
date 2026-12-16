@@ -988,8 +988,9 @@ static size_t qnc_encode_rgb_rowxor(const uint8_t *tile, uint32_t row_mask, uint
     }
     return pos;
 }
-static void qnc_decode_rgb_rowxor(const uint8_t *in, uint8_t *tile_out) {
+static int qnc_decode_rgb_rowxor(const uint8_t *in, uint8_t *tile_out) {
     size_t pos = 0; uint32_t row_mask = 0; memcpy(&row_mask, in + pos, 4); pos += 4;
+    if (!(row_mask & 1u)) return 0;
     for (int y = 0; y < 32; y++) {
         uint8_t *dst = tile_out + y * 96;
         if (!(row_mask & (1u << y))) { memcpy(dst, tile_out + (y - 1) * 96, 96); continue; }
@@ -1013,6 +1014,7 @@ static void qnc_decode_rgb_rowxor(const uint8_t *in, uint8_t *tile_out) {
             }
         }
     }
+    return 1;
 }
 
 static inline void qnc_rwht4_1d_fwd(int32_t a, int32_t b, int32_t c, int32_t d,
@@ -1022,9 +1024,12 @@ static inline void qnc_rwht4_1d_fwd(int32_t a, int32_t b, int32_t c, int32_t d,
 }
 static inline void qnc_rwht4_1d_inv(int32_t a2, int32_t d1, int32_t b2, int32_t c1,
                                    int32_t *a, int32_t *b, int32_t *c, int32_t *d) {
-    int32_t a1 = a2 + c1, b1 = b2 - d1, t = (a1 - b1) >> 1; int32_t vc = t - c1, vd = t - d1;
-    *a = a1 - vd; *b = b1 + vc; *c = vc; *d = vd;
+    uint32_t a1 = (uint32_t)a2 + (uint32_t)c1, b1 = (uint32_t)b2 - (uint32_t)d1;
+    int32_t t = (int32_t)(a1 - b1) >> 1; uint32_t vc = (uint32_t)t - (uint32_t)c1, vd = (uint32_t)t - (uint32_t)d1;
+    *a = (int32_t)(a1 - vd); *b = (int32_t)(b1 + vc); *c = (int32_t)vc; *d = (int32_t)vd;
 }
+static inline int32_t qnc_add_wrap(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static inline int32_t qnc_sub_wrap(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
 static inline int32_t qnc_pred_med4_i16_scalar(int32_t n, int32_t s, int32_t w, int32_t e) {
     int32_t mn1 = n < s ? n : s, mx1 = n < s ? s : n; int32_t mn2 = w < e ? w : e, mx2 = w < e ? e : w;
     int32_t mid1 = mn1 > mn2 ? mn1 : mn2, mid2 = mx1 < mx2 ? mx1 : mx2;
@@ -1508,16 +1513,18 @@ static void qnc_med4rb_3l_inv_i16(const int16_t *in, int16_t dc, int16_t *dst) {
 static inline int32_t qnc_pred_med4_i32_scalar(int32_t n, int32_t s, int32_t w, int32_t e) {
     int32_t mn1 = n < s ? n : s, mx1 = n > s ? n : s; int32_t mn2 = w < e ? w : e, mx2 = w > e ? w : e;
     int32_t mid1 = mn1 > mn2 ? mn1 : mn2, mid2 = mx1 < mx2 ? mx1 : mx2;
-    return (mid1 + mid2 + 1) >> 1;
+    return qnc_add_wrap(qnc_add_wrap(mid1, mid2), 1) >> 1;
 }
+static inline int32_t qnc_abs_wrap(int32_t v) { return v < 0 ? qnc_sub_wrap(0, v) : v; }
 static inline int32_t qnc_pred_cubic_i32_scalar(int32_t n2, int32_t n, int32_t s, int32_t s2,
                                                int32_t w2, int32_t w, int32_t e, int32_t e2) {
-    int32_t sum_in  = w + e + n + s; int32_t sum_out = w2 + e2 + n2 + s2;
-    int32_t corr = sum_in - sum_out; if (corr < 0) corr = -corr;
-    int32_t dh = w - e; if (dh < 0) dh = -dh;
-    int32_t dv = n - s; if (dv < 0) dv = -dv;
-    if (corr > ((dh + dv) * 2 + 384)) return qnc_pred_med4_i32_scalar(n, s, w, e);
-    return (9 * sum_in - sum_out + 16) >> 5;
+    int32_t sum_in  = qnc_add_wrap(qnc_add_wrap(w, e), qnc_add_wrap(n, s));
+    int32_t sum_out = qnc_add_wrap(qnc_add_wrap(w2, e2), qnc_add_wrap(n2, s2));
+    int32_t corr = qnc_abs_wrap(qnc_sub_wrap(sum_in, sum_out));
+    int32_t dh = qnc_abs_wrap(qnc_sub_wrap(w, e));
+    int32_t dv = qnc_abs_wrap(qnc_sub_wrap(n, s));
+    if (corr > qnc_add_wrap((int32_t)((uint32_t)qnc_add_wrap(dh, dv) * 2u), 384)) return qnc_pred_med4_i32_scalar(n, s, w, e);
+    return qnc_add_wrap(qnc_sub_wrap((int32_t)((uint32_t)sum_in * 9u), sum_out), 16) >> 5;
 }
 #if QUINCET_USE_AVX2
 static inline __m256i qnc_pred_med4_i32_avx2(__m256i n, __m256i s, __m256i w, __m256i e) {
@@ -1564,7 +1571,7 @@ static inline void qnc_cubic_row_i32(const int32_t *n2, const int32_t *n, const 
 #else
     for (int i = 0; i < count; i++) {
         int32_t pr = qnc_pred_cubic_i32_scalar(n2[i], n[i], s[i], s2[i], w2[i], w[i], e[i], e2[i]);
-        dst[i] = is_inv ? (src[i] + pr) : (src[i] - pr);
+        dst[i] = is_inv ? qnc_add_wrap(src[i], pr) : qnc_sub_wrap(src[i], pr);
     }
 #endif
 }
@@ -1681,8 +1688,8 @@ static void qnc_cubicrb_3l_inv_i32(const int32_t *in, int32_t *dst) {
         const int32_t *s = in + 16 + rr * 4;
         for (int c = 0; c < 4; c++) {
             int cm1 = c > 0 ? c - 1 : 0, cp1 = c < 3 ? c + 1 : 3, cp2 = c < 2 ? c + 2 : 3;
-            od8[2 * rr + 1][c] = s[c] + qnc_pred_cubic_i32_scalar(ev8[rm1][cm1], ev8[r0][c], ev8[r1][cp1], ev8[r2][cp2],
-                                                                 ev8[rm1][cp2], ev8[r0][cp1], ev8[r1][c], ev8[r2][cm1]);
+            od8[2 * rr + 1][c] = qnc_add_wrap(s[c], qnc_pred_cubic_i32_scalar(ev8[rm1][cm1], ev8[r0][c], ev8[r1][cp1], ev8[r2][cp2],
+                                                                             ev8[rm1][cp2], ev8[r0][cp1], ev8[r1][c], ev8[r2][cm1]));
         }
     }
     for (int r = 0; r < 8; r++) {
@@ -1690,13 +1697,13 @@ static void qnc_cubicrb_3l_inv_i32(const int32_t *in, int32_t *dst) {
         if ((r & 1) == 0) {
             int ru2 = r >= 3 ? r - 3 : 1, rd2 = r <= 4 ? r + 3 : 7;
             for (int c = 0; c < 4; c++)
-                od8[r][c] = s[c] + qnc_pred_cubic_i32_scalar(od8[ru2][c], od8[ru][c], od8[rd][c], od8[rd2][c],
-                                                            ev8[r][c > 0 ? c - 1 : 0], ev8[r][c], ev8[r][c < 3 ? c + 1 : 3], ev8[r][c < 2 ? c + 2 : 3]);
+                od8[r][c] = qnc_add_wrap(s[c], qnc_pred_cubic_i32_scalar(od8[ru2][c], od8[ru][c], od8[rd][c], od8[rd2][c],
+                                                                        ev8[r][c > 0 ? c - 1 : 0], ev8[r][c], ev8[r][c < 3 ? c + 1 : 3], ev8[r][c < 2 ? c + 2 : 3]));
         } else {
             int ru2 = r >= 3 ? r - 3 : 0, rd2 = r <= 4 ? r + 3 : 6;
             for (int c = 0; c < 4; c++)
-                ev8[r][c] = s[c] + qnc_pred_cubic_i32_scalar(ev8[ru2][c], ev8[ru][c], ev8[rd][c], ev8[rd2][c],
-                                                            od8[r][c >= 2 ? c - 2 : 0], od8[r][c > 0 ? c - 1 : 0], od8[r][c], od8[r][c < 3 ? c + 1 : 3]);
+                ev8[r][c] = qnc_add_wrap(s[c], qnc_pred_cubic_i32_scalar(ev8[ru2][c], ev8[ru][c], ev8[rd][c], ev8[rd2][c],
+                                                                        od8[r][c >= 2 ? c - 2 : 0], od8[r][c > 0 ? c - 1 : 0], od8[r][c], od8[r][c < 3 ? c + 1 : 3]));
         }
     }
     int32_t ev2[16][12], od2[16][12], tmp[16];
@@ -1779,6 +1786,8 @@ static void qnc_cubicrb_3l_inv_i32(const int32_t *in, int32_t *dst) {
 }
 
 #define QNC_SPLIT_THRESH 3
+#define QNC_SHIFT_MAX 14u
+#define QNC_CLEN_MAX (16u * 4u * 2u * QNC_SHIFT_MAX)
 static inline int qnc_choose_shift_16(uint32_t sum_abs, int nnz, int max_shift) {
     if (nnz <= 6) return 0;
     uint32_t scaled = (sum_abs * 5u) >> 6;
@@ -2137,15 +2146,20 @@ static size_t qnc_decode_plane_i16(const uint8_t *in, int16_t *out_dc, int16_t *
     size_t pos = 0; int16_t dc = 0; memcpy(&dc, in + pos, 2); pos += 2;
     if (out_dc) *out_dc = dc;
     uint16_t active_mask = 0u, clen = 0u; memcpy(&active_mask, in + pos, 2); pos += 2;
-    memcpy(&clen, in + pos, 2); pos += 2; const uint8_t *coset_ptr = in + pos; pos += clen;
+    memcpy(&clen, in + pos, 2); pos += 2; if (clen > QNC_CLEN_MAX) return 0;
+    const uint8_t *coset_ptr = in + pos; pos += clen;
     QncBitReader br; qnc_br_init(&br, in + pos); int s_prev = 0; size_t cpos = 0;
     for (int b = 0; b < 16; b++) {
         int16_t *blk = coeffs + b * 64;
         if (!(active_mask & (1u << b))) { memset(blk, 0, 64 * sizeof(int16_t)); continue; } int eff_s[4];
         if (qnc_br_get(&br, 1) == 0u) {
             int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[0] = eff_s[1] = eff_s[2] = eff_s[3] = s;
+            if ((unsigned)s > QNC_SHIFT_MAX) return 0;
         } else {
-            for (int g = 0; g < 4; g++) { int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[g] = s; }
+            for (int g = 0; g < 4; g++) {
+                int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[g] = s;
+                if ((unsigned)s > QNC_SHIFT_MAX) return 0;
+            }
         }
         RpQ64Decoded dq; int has_q = qnc_decode_q64_masks(&br, 0, &dq);
         if (!has_q) {
@@ -2191,12 +2205,13 @@ static size_t qnc_decode_plane_i16(const uint8_t *in, int16_t *out_dc, int16_t *
             if (s == 0) { for (int i = 0; i < 16; i++) dst[i] = (int16_t)q[g * 16 + i]; }
             else {
                 uint16_t r_u[16]; qnc_unpack_coset_16_u16_scalar(coset_ptr + cpos, s, r_u); int32_t half = 1 << (s - 1);
-                for (int i = 0; i < 16; i++) dst[i] = (int16_t)((int32_t)((uint32_t)q[g * 16 + i] << s) + (int32_t)r_u[i] - half);
+                for (int i = 0; i < 16; i++) dst[i] = (int16_t)(((uint32_t)q[g * 16 + i] << s) + (uint32_t)r_u[i] - (uint32_t)half);
                 cpos += (size_t)(2 * s);
             }
         }
 #endif
     }
+    if (cpos > clen) return 0;
     return pos + qnc_br_bytes_consumed(&br);
 }
 static size_t qnc_encode_plane_i32(int32_t *coeffs, int max_shift, uint8_t *out) {
@@ -2281,15 +2296,20 @@ static size_t qnc_encode_plane_i32(int32_t *coeffs, int max_shift, uint8_t *out)
 static size_t qnc_decode_plane_i32(const uint8_t *in, int32_t *coeffs) {
     size_t pos = 0; int32_t dc = 0; memcpy(&dc, in + pos, 4); pos += 4;
     uint16_t active_mask = 0u, clen = 0u; memcpy(&active_mask, in + pos, 2); pos += 2;
-    memcpy(&clen, in + pos, 2); pos += 2; const uint8_t *coset_ptr = in + pos; pos += clen;
+    memcpy(&clen, in + pos, 2); pos += 2; if (clen > QNC_CLEN_MAX) return 0;
+    const uint8_t *coset_ptr = in + pos; pos += clen;
     QncBitReader br; qnc_br_init(&br, in + pos); int s_prev = 0; size_t cpos = 0;
     for (int b = 0; b < 16; b++) {
         int32_t *blk = coeffs + b * 64;
         if (!(active_mask & (1u << b))) { memset(blk, 0, 64 * sizeof(int32_t)); continue; } int eff_s[4];
         if (qnc_br_get(&br, 1) == 0u) {
             int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[0] = eff_s[1] = eff_s[2] = eff_s[3] = s;
+            if ((unsigned)s > QNC_SHIFT_MAX) return 0;
         } else {
-            for (int g = 0; g < 4; g++) { int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[g] = s; }
+            for (int g = 0; g < 4; g++) {
+                int s = qnc_br_get_delta_s(&br, s_prev); s_prev = s; eff_s[g] = s;
+                if ((unsigned)s > QNC_SHIFT_MAX) return 0;
+            }
         }
         RpQ64Decoded dq; int has_q = qnc_decode_q64_masks(&br, 1, &dq);
         if (!has_q) {
@@ -2340,12 +2360,13 @@ static size_t qnc_decode_plane_i32(const uint8_t *in, int32_t *coeffs) {
             if (s == 0) { memcpy(dst, q + g * 16, 64); }
             else {
                 uint16_t r_u[16]; qnc_unpack_coset_16_u16_scalar(coset_ptr + cpos, s, r_u); int32_t half = 1 << (s - 1);
-                for (int i = 0; i < 16; i++) dst[i] = (int32_t)((uint32_t)q[g * 16 + i] << s) + (int32_t)r_u[i] - half;
+                for (int i = 0; i < 16; i++) dst[i] = (int32_t)(((uint32_t)q[g * 16 + i] << s) + (uint32_t)r_u[i] - (uint32_t)half);
                 cpos += (size_t)(2 * s);
             }
         }
 #endif
     }
+    if (cpos > clen) return 0;
     coeffs[0] = dc;
     return pos + qnc_br_bytes_consumed(&br);
 }
@@ -2519,30 +2540,48 @@ static size_t qnc_encode_rgb8_tile_body(const uint8_t *tbuf, uint32_t gpal[255],
     return pos;
 }
 
-static size_t qnc_decode_rgb8_tile_body(const uint8_t *in, const uint8_t *p, uint8_t *rgb_out) {
+#define QNC_PLANE_REACH (8u + QNC_CLEN_MAX + 16u * 256u + 16u)
+#define QNC_TILE_PAYLOAD_MAX (1024u * 4u * 2u + 128u)
+#define QNC_TILE_WINDOW (QNC_TILE_PAYLOAD_MAX + 8u + QNC_PLANE_REACH)
+#define QNC_OS_MONOID_REACH 1280u
+#define QNC_RGB_ROWXOR_REACH 3200u
+
+static size_t qnc_decode_rgb8_tile_body(const QncHeader *hdr, const uint8_t *in, const uint8_t *tile0, const uint8_t *p, uint8_t *rgb_out) {
     const uint8_t *p0_start = p;
     QncColorMode cmode = (QncColorMode)(*p++);
     if (cmode == QNC_COLOR_OS_MONOID_GPAL) {
         int k_os = *p++; const uint8_t *gp = in + sizeof(QncHeader);
         uint8_t pr[64] = {0}, pg[64] = {0}, pb[64] = {0};
-        for (int j = 0; j < k_os; j++) { uint32_t gi = p[j]; pr[j] = gp[gi*3]; pg[j] = gp[gi*3+1]; pb[j] = gp[gi*3+2]; }
+        if (k_os > 64) return 0;
+        for (int j = 0; j < k_os; j++) {
+            uint32_t gi = p[j];
+            if (gi >= hdr->gpal_count) return 0;
+            pr[j] = gp[gi*3]; pg[j] = gp[gi*3+1]; pb[j] = gp[gi*3+2];
+        }
         qnc_decode_os_rowxor_rgb8(p + k_os, k_os, pr, pg, pb, rgb_out);
         return (size_t)(p - p0_start);
     }
     if (cmode == QNC_COLOR_OS_MONOID) {
         int k_os = *p++;
         uint8_t pr[64] = {0}, pg[64] = {0}, pb[64] = {0};
+        if (k_os > 64) return 0;
         for (int j = 0; j < k_os; j++) { pr[j] = p[0]; pg[j] = p[1]; pb[j] = p[2]; p += 3; }
         qnc_decode_os_rowxor_rgb8(p, k_os, pr, pg, pb, rgb_out);
         return (size_t)(p - p0_start);
     }
-    if (cmode == QNC_COLOR_RGB_ROWXOR) { qnc_decode_rgb_rowxor(p, rgb_out); return (size_t)(p - p0_start); }
+    if (cmode == QNC_COLOR_RGB_ROWXOR) { return qnc_decode_rgb_rowxor(p, rgb_out) ? (size_t)(p - p0_start) : 0; }
+    if (cmode != QNC_COLOR_YCOCG3 && cmode != QNC_COLOR_FRACSL3Z) return 0;
     int8_t a = 0, bc = 0, cc = 0;
     if (cmode == QNC_COLOR_FRACSL3Z) { a = (int8_t)p[0]; bc = (int8_t)p[1]; cc = (int8_t)p[2]; p += 3; }
-    int16_t coeffs[1024], p0[1024], p1[1024], p2[1024], dc = 0;
-    p += qnc_decode_plane_i16(p, &dc, coeffs); qnc_med4rb_3l_inv_i16(coeffs, dc, p0);
-    p += qnc_decode_plane_i16(p, &dc, coeffs); qnc_med4rb_3l_inv_i16(coeffs, dc, p1);
-    p += qnc_decode_plane_i16(p, &dc, coeffs); qnc_med4rb_3l_inv_i16(coeffs, dc, p2);
+    int16_t coeffs[1024], p0[1024], p1[1024], p2[1024], dc = 0; size_t n;
+    if (!(n = qnc_decode_plane_i16(p, &dc, coeffs))) return 0;
+    p += n; qnc_med4rb_3l_inv_i16(coeffs, dc, p0);
+    if ((size_t)(p - tile0) > QNC_TILE_PAYLOAD_MAX) return 0;
+    if (!(n = qnc_decode_plane_i16(p, &dc, coeffs))) return 0;
+    p += n; qnc_med4rb_3l_inv_i16(coeffs, dc, p1);
+    if ((size_t)(p - tile0) > QNC_TILE_PAYLOAD_MAX) return 0;
+    if (!(n = qnc_decode_plane_i16(p, &dc, coeffs))) return 0;
+    p += n; qnc_med4rb_3l_inv_i16(coeffs, dc, p2);
     qnc_color_inv_store_rgb8(cmode, a, bc, cc, p0, p1, p2, rgb_out);
     return (size_t)(p - p0_start);
 }
@@ -2755,28 +2794,166 @@ size_t quincet_encode(const uint8_t *raw, int width, int height, int channels, i
     return out_pos;
 }
 
-static inline uint32_t qnc_lookup_tile_entry(const uint8_t *in, const QncHeader *hdr, int tid) {
+static int qnc_check_header(const uint8_t *in, size_t in_len, QncHeader *hdr) {
+    if (in_len < sizeof(QncHeader)) return -1;
+    memcpy(hdr, in, sizeof(*hdr));
+    if (hdr->magic != QUINCET_MAGIC) return -1;
+    int fmt_ok = (hdr->channels == 1 && (hdr->bit_depth == 8 || hdr->bit_depth == 16)) ||
+                 ((hdr->channels == 3 || hdr->channels == 4) && hdr->bit_depth == 8);
+    if (!fmt_ok || hdr->width == 0u || hdr->height == 0u || hdr->dir_mode > QUINCET_DIR_D8U16) return -2;
+    uint64_t n_tiles = (uint64_t)(((uint32_t)hdr->width + 31u) / 32u) * (uint64_t)(((uint32_t)hdr->height + 31u) / 32u);
+    uint64_t dp = (uint64_t)sizeof(QncHeader) + (uint64_t)hdr->gpal_count * 3u, dir_bytes;
+    if (dp > in_len) return -2;
+    if (hdr->dir_mode == QUINCET_DIR_FLAT32) dir_bytes = n_tiles * 4u;
+    else if (hdr->dir_mode == QUINCET_DIR_DICT8) dir_bytes = (uint64_t)hdr->dict_size * 4u + n_tiles;
+    else if (hdr->dir_mode == QUINCET_DIR_DICT16) dir_bytes = (uint64_t)hdr->dict_size * 4u + n_tiles * 2u;
+    else {
+        if (dp >= in_len) return -2;
+        dir_bytes = 1u + (uint64_t)in[dp] * 4u + (uint64_t)hdr->dict_size * 2u + n_tiles;
+    }
+    if (dp + dir_bytes > hdr->payload_offset || hdr->payload_offset > in_len) return -2;
+    return 0;
+}
+
+static inline int qnc_lookup_tile_entry(const uint8_t *in, const QncHeader *hdr, int tid, uint32_t *entry) {
     const uint8_t *dp = in + sizeof(QncHeader) + (size_t)hdr->gpal_count * 3u;
     if (hdr->dir_mode == QUINCET_DIR_FLAT32) {
-        uint32_t e; memcpy(&e, dp + (size_t)tid * 4u, 4); return e;
+        memcpy(entry, dp + (size_t)tid * 4u, 4); return 0;
     } else if (hdr->dir_mode == QUINCET_DIR_D8U16) {
         uint32_t n_sol = dp[0]; const uint8_t *sp = dp + 1u, *d16 = sp + (size_t)n_sol * 4u, *ix = d16 + (size_t)hdr->dict_size * 2u;
+        if (ix[tid] >= hdr->dict_size) return -2;
         uint16_t e16; memcpy(&e16, d16 + (size_t)ix[tid] * 2u, 2);
-        if (e16 & 0x8000u) { uint32_t se; memcpy(&se, sp + (size_t)(e16 & 0x7FFFu) * 4u, 4); return se; }
-        return (uint32_t)e16;
+        if (e16 & 0x8000u) {
+            if ((uint32_t)(e16 & 0x7FFFu) >= n_sol) return -2;
+            memcpy(entry, sp + (size_t)(e16 & 0x7FFFu) * 4u, 4); return 0;
+        }
+        *entry = (uint32_t)e16; return 0;
     } else if (hdr->dir_mode == QUINCET_DIR_DICT8) {
-        uint32_t d = dp[(size_t)hdr->dict_size * 4u + (size_t)tid], e;
-        memcpy(&e, dp + (size_t)d * 4u, 4); return e;
+        uint32_t d = dp[(size_t)hdr->dict_size * 4u + (size_t)tid];
+        if (d >= hdr->dict_size) return -2;
+        memcpy(entry, dp + (size_t)d * 4u, 4); return 0;
     } else {
-        uint16_t d; memcpy(&d, dp + (size_t)hdr->dict_size * 4u + (size_t)tid * 2u, 2);
-        uint32_t e; memcpy(&e, dp + (size_t)d * 4u, 4); return e;
+        uint16_t d16; memcpy(&d16, dp + (size_t)hdr->dict_size * 4u + (size_t)tid * 2u, 2);
+        if ((uint32_t)d16 >= hdr->dict_size) return -2;
+        memcpy(entry, dp + (size_t)d16 * 4u, 4); return 0;
     }
 }
 
-#define QNC_TILE_PAYLOAD_MAX (1024u * 4u * 2u + 128u)
 #define QNC_READ_GUARD 16u
 
-static void qnc_decode_tile_entry(const uint8_t *in, size_t in_len, const QncHeader *hdr, uint32_t entry, uint8_t *tile_out) {
+static int qnc_decode_tile_payload(const QncHeader *hdr, const uint8_t *in, const uint8_t *p, uint8_t *tile_out) {
+    const uint8_t *tile0 = p;
+    if (hdr->channels == 3) {
+        return qnc_decode_rgb8_tile_body(hdr, in, tile0, p, tile_out) ? 0 : -2;
+    } else if (hdr->channels == 4) {
+        QncRgbaMode amode = (QncRgbaMode)(*p++);
+        if (amode == QNC_RGBA_SOLID_RGBA) {
+            uint8_t r = p[0], g = p[1], b = p[2], a = p[3], row[128];
+            for (int i = 0; i < 32; i++) { row[i*4] = r; row[i*4+1] = g; row[i*4+2] = b; row[i*4+3] = a; }
+            for (int y = 0; y < 32; y++) memcpy(tile_out + y * 128, row, 128);
+        } else if (amode == QNC_RGBA_OPAQUE) {
+            uint8_t rgb_tile[1024 * 3];
+            if (!qnc_decode_rgb8_tile_body(hdr, in, tile0, p, rgb_tile)) return -2;
+            for (int i = 0; i < 1024; i++) {
+                tile_out[i*4+0] = rgb_tile[i*3+0]; tile_out[i*4+1] = rgb_tile[i*3+1];
+                tile_out[i*4+2] = rgb_tile[i*3+2]; tile_out[i*4+3] = 255u;
+            }
+        } else if (amode == QNC_RGBA_FULL) {
+            int16_t acoeffs[1024], alpha16[1024], adc = 0; size_t n;
+            if (!(n = qnc_decode_plane_i16(p, &adc, acoeffs))) return -2;
+            p += n;
+            if ((size_t)(p - tile0) > QNC_TILE_PAYLOAD_MAX) return -2;
+            qnc_med4rb_3l_inv_i16(acoeffs, adc, alpha16);
+            uint8_t rgb_tile[1024 * 3];
+            if (!qnc_decode_rgb8_tile_body(hdr, in, tile0, p, rgb_tile)) return -2;
+            for (int i = 0; i < 1024; i++) {
+                tile_out[i*4+0] = rgb_tile[i*3+0]; tile_out[i*4+1] = rgb_tile[i*3+1];
+                tile_out[i*4+2] = rgb_tile[i*3+2]; tile_out[i*4+3] = (uint8_t)alpha16[i];
+            }
+        } else {
+            return -2;
+        }
+    } else if (hdr->bit_depth == 8) {
+        int16_t coeffs[1024], plane16[1024], dc = 0;
+        if (!qnc_decode_plane_i16(p, &dc, coeffs)) return -2;
+        qnc_med4rb_3l_inv_i16(coeffs, dc, plane16);
+        for (int i = 0; i < 1024; i++) tile_out[i] = (uint8_t)plane16[i];
+    } else {
+        int32_t coeffs[1024], plane32[1024];
+        if (!qnc_decode_plane_i32(p, coeffs)) return -2;
+        qnc_cubicrb_3l_inv_i32(coeffs, plane32);
+        uint16_t *d16 = (uint16_t *)tile_out;
+        for (int i = 0; i < 1024; i++) d16[i] = (uint16_t)plane32[i];
+    }
+    return 0;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QNC_NOINLINE __declspec(noinline)
+#else
+#define QNC_NOINLINE __attribute__((noinline))
+#endif
+
+static inline size_t qnc_rgb8_window_needed(uint8_t cmode) {
+    if (cmode == (uint8_t)QNC_COLOR_OS_MONOID_GPAL || cmode == (uint8_t)QNC_COLOR_OS_MONOID) return QNC_OS_MONOID_REACH;
+    if (cmode == (uint8_t)QNC_COLOR_RGB_ROWXOR) return QNC_RGB_ROWXOR_REACH;
+    if (cmode == (uint8_t)QNC_COLOR_YCOCG3 || cmode == (uint8_t)QNC_COLOR_FRACSL3Z) return QNC_TILE_WINDOW;
+    return 1u;
+}
+
+static inline size_t qnc_tile_window_needed(const QncHeader *hdr, const uint8_t *src, size_t avail) {
+    if (hdr->channels == 1) return QNC_PLANE_REACH;
+    if (hdr->channels == 3) return qnc_rgb8_window_needed(src[0]);
+    uint8_t amode = src[0];
+    if (amode == (uint8_t)QNC_RGBA_SOLID_RGBA) return 5u;
+    if (amode == (uint8_t)QNC_RGBA_OPAQUE) {
+        if (avail < 2u) return QNC_TILE_WINDOW;
+        size_t w = qnc_rgb8_window_needed(src[1]);
+        return (w == QNC_TILE_WINDOW) ? QNC_TILE_WINDOW : (1u + w);
+    }
+    if (amode == (uint8_t)QNC_RGBA_FULL) return QNC_TILE_WINDOW;
+    return 1u;
+}
+
+typedef struct {
+    size_t  base;
+    size_t  padded_len;
+    int     ready;
+    uint8_t buf[QNC_TILE_WINDOW * 2u + QNC_READ_GUARD];
+} QncTailCache;
+
+static QNC_NOINLINE int qnc_decode_tile_tail(const QncHeader *hdr, const uint8_t *in, const uint8_t *src,
+                                             size_t avail, size_t need, uint8_t *tile_out) {
+    uint8_t tail[QNC_TILE_WINDOW + QNC_READ_GUARD];
+    memcpy(tail, src, avail);
+    memset(tail + avail, 0, need + QNC_READ_GUARD - avail);
+    return qnc_decode_tile_payload(hdr, in, tail, tile_out);
+}
+
+static QNC_NOINLINE int qnc_decode_tile_tail_cached(const QncHeader *hdr, const uint8_t *in,
+                                                    size_t off, size_t avail, size_t need,
+                                                    uint8_t *tile_out, QncTailCache *tc) {
+    if (tc) {
+        if (!tc->ready) {
+            tc->base = off;
+            memcpy(tc->buf, in + off, avail);
+            memset(tc->buf + avail, 0, need + QNC_READ_GUARD);
+            tc->padded_len = avail + need;
+            tc->ready = 1;
+            return qnc_decode_tile_payload(hdr, in, tc->buf, tile_out);
+        }
+        if (off >= tc->base) {
+            size_t rel = off - tc->base;
+            if (rel + need <= tc->padded_len) {
+                return qnc_decode_tile_payload(hdr, in, tc->buf + rel, tile_out);
+            }
+        }
+    }
+    return qnc_decode_tile_tail(hdr, in, in + off, avail, need, tile_out);
+}
+
+static int qnc_decode_tile_entry_ex(const uint8_t *in, size_t in_len, const QncHeader *hdr,
+                                    uint32_t entry, uint8_t *tile_out, QncTailCache *tc) {
     if (entry & 0x80000000u) {
         if (hdr->channels == 3) {
             uint8_t r = (uint8_t)((entry >> 16) & 255u), g = (uint8_t)((entry >> 8) & 255u), b = (uint8_t)(entry & 255u), row[96];
@@ -2792,62 +2969,30 @@ static void qnc_decode_tile_entry(const uint8_t *in, size_t in_len, const QncHea
             uint16_t v = (uint16_t)(entry & 0xFFFFu), *d16 = (uint16_t *)tile_out;
             for (int i = 0; i < 1024; i++) d16[i] = v;
         }
-        return;
+        return 0;
     }
     size_t off = (size_t)hdr->payload_offset + (entry & 0x3FFFFFFFu);
-    const uint8_t *p = in + off;
-    uint8_t tail[QNC_TILE_PAYLOAD_MAX + QNC_READ_GUARD];
-    if (off > in_len || in_len - off < sizeof(tail)) {
-        size_t n = off < in_len ? in_len - off : 0;
-        memcpy(tail, in + (off < in_len ? off : in_len), n);
-        memset(tail + n, 0, sizeof(tail) - n);
-        p = tail;
+    int rc = -2;
+    if (off < in_len) {
+        size_t avail = in_len - off;
+        size_t need = qnc_tile_window_needed(hdr, in + off, avail);
+        rc = (avail >= need) ? qnc_decode_tile_payload(hdr, in, in + off, tile_out)
+                             : qnc_decode_tile_tail_cached(hdr, in, off, avail, need, tile_out, tc);
     }
-    if (hdr->channels == 3) {
-        (void)qnc_decode_rgb8_tile_body(in, p, tile_out);
-    } else if (hdr->channels == 4) {
-        QncRgbaMode amode = (QncRgbaMode)(*p++);
-        if (amode == QNC_RGBA_SOLID_RGBA) {
-            uint8_t r = p[0], g = p[1], b = p[2], a = p[3], row[128];
-            for (int i = 0; i < 32; i++) { row[i*4] = r; row[i*4+1] = g; row[i*4+2] = b; row[i*4+3] = a; }
-            for (int y = 0; y < 32; y++) memcpy(tile_out + y * 128, row, 128);
-        } else if (amode == QNC_RGBA_OPAQUE) {
-            uint8_t rgb_tile[1024 * 3];
-            (void)qnc_decode_rgb8_tile_body(in, p, rgb_tile);
-            for (int i = 0; i < 1024; i++) {
-                tile_out[i*4+0] = rgb_tile[i*3+0]; tile_out[i*4+1] = rgb_tile[i*3+1];
-                tile_out[i*4+2] = rgb_tile[i*3+2]; tile_out[i*4+3] = 255u;
-            }
-        } else {
-            int16_t acoeffs[1024], alpha16[1024], adc = 0;
-            p += qnc_decode_plane_i16(p, &adc, acoeffs);
-            qnc_med4rb_3l_inv_i16(acoeffs, adc, alpha16);
-            uint8_t rgb_tile[1024 * 3];
-            (void)qnc_decode_rgb8_tile_body(in, p, rgb_tile);
-            for (int i = 0; i < 1024; i++) {
-                tile_out[i*4+0] = rgb_tile[i*3+0]; tile_out[i*4+1] = rgb_tile[i*3+1];
-                tile_out[i*4+2] = rgb_tile[i*3+2]; tile_out[i*4+3] = (uint8_t)alpha16[i];
-            }
-        }
-    } else if (hdr->bit_depth == 8) {
-        int16_t coeffs[1024], plane16[1024], dc = 0;
-        (void)qnc_decode_plane_i16(p, &dc, coeffs);
-        qnc_med4rb_3l_inv_i16(coeffs, dc, plane16);
-        for (int i = 0; i < 1024; i++) tile_out[i] = (uint8_t)plane16[i];
-    } else {
-        int32_t coeffs[1024], plane32[1024];
-        (void)qnc_decode_plane_i32(p, coeffs);
-        qnc_cubicrb_3l_inv_i32(coeffs, plane32);
-        uint16_t *d16 = (uint16_t *)tile_out;
-        for (int i = 0; i < 1024; i++) d16[i] = (uint16_t)plane32[i];
-    }
+    if (rc != 0) memset(tile_out, 0, (size_t)1024 * (size_t)hdr->channels * (size_t)(hdr->bit_depth / 8));
+    return rc;
+}
+
+static inline int qnc_decode_tile_entry(const uint8_t *in, size_t in_len, const QncHeader *hdr,
+                                        uint32_t entry, uint8_t *tile_out) {
+    return qnc_decode_tile_entry_ex(in, in_len, hdr, entry, tile_out, NULL);
 }
 
 int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t out_cap) {
     quincet_init();
-    if (!in || !out_raw || in_len < sizeof(QncHeader)) return -1;
-    QncHeader hdr; memcpy(&hdr, in, sizeof(hdr));
-    if (hdr.magic != QUINCET_MAGIC) return -1;
+    if (!in || !out_raw) return -1;
+    QncHeader hdr; int hrc = qnc_check_header(in, in_len, &hdr);
+    if (hrc != 0) return hrc;
     int width = (int)hdr.width, height = (int)hdr.height;
     int tiles_x = (width + 31) / 32, tiles_y = (height + 31) / 32, n_tiles = tiles_x * tiles_y;
     int bpp_bytes = hdr.channels * (hdr.bit_depth / 8);
@@ -2856,16 +3001,19 @@ int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t ou
     size_t row_bytes = (size_t)32 * (size_t)bpp_bytes;
     size_t stride = (size_t)width * (size_t)bpp_bytes;
     uint8_t tile_buf[1024 * 4];
+    QncTailCache tc;
+    tc.ready = 0;
     int32_t first_tid[256];
     int use_dict8_cache = (hdr.dir_mode == QUINCET_DIR_DICT8 || hdr.dir_mode == QUINCET_DIR_D8U16);
     if (use_dict8_cache) for (int i = 0; i < 256; i++) first_tid[i] = -1;
 
     const uint8_t *dp = in + sizeof(QncHeader) + (size_t)hdr.gpal_count * 3u;
     const uint8_t *idx8 = NULL, *sp = NULL, *d16 = NULL;
+    uint32_t n_sol = 0;
     if (hdr.dir_mode == QUINCET_DIR_DICT8) {
         idx8 = dp + (size_t)hdr.dict_size * 4u;
     } else if (hdr.dir_mode == QUINCET_DIR_D8U16) {
-        uint32_t n_sol = dp[0]; sp = dp + 1u; d16 = sp + (size_t)n_sol * 4u; idx8 = d16 + (size_t)hdr.dict_size * 2u;
+        n_sol = dp[0]; sp = dp + 1u; d16 = sp + (size_t)n_sol * 4u; idx8 = d16 + (size_t)hdr.dict_size * 2u;
     }
 
     for (int tid = 0; tid < n_tiles; tid++) {
@@ -2876,6 +3024,7 @@ int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t ou
         size_t copy_bytes = (size_t)xlim * (size_t)bpp_bytes;
         uint8_t *dst = out_raw + (size_t)y0 * stride + (size_t)x0 * (size_t)bpp_bytes;
 
+        uint32_t entry;
         if (use_dict8_cache) {
             uint8_t d = idx8[tid];
             if (first_tid[d] >= 0) {
@@ -2884,20 +3033,23 @@ int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t ou
                 for (int r = 0; r < ylim; r++) memcpy(dst + (size_t)r * stride, src + (size_t)r * stride, copy_bytes);
                 continue;
             }
+            if ((uint32_t)d >= hdr.dict_size) return -2;
             if (xlim == 32 && ylim == 32) first_tid[d] = tid;
-            uint32_t entry;
             if (hdr.dir_mode == QUINCET_DIR_D8U16) {
                 uint16_t e16; memcpy(&e16, d16 + (size_t)d * 2u, 2);
-                if (e16 & 0x8000u) memcpy(&entry, sp + (size_t)(e16 & 0x7FFFu) * 4u, 4);
-                else entry = (uint32_t)e16;
+                if (e16 & 0x8000u) {
+                    if ((uint32_t)(e16 & 0x7FFFu) >= n_sol) return -2;
+                    memcpy(&entry, sp + (size_t)(e16 & 0x7FFFu) * 4u, 4);
+                } else {
+                    entry = (uint32_t)e16;
+                }
             } else {
                 memcpy(&entry, dp + (size_t)d * 4u, 4);
             }
-            qnc_decode_tile_entry(in, in_len, &hdr, entry, tile_buf);
         } else {
-            uint32_t entry = qnc_lookup_tile_entry(in, &hdr, tid);
-            qnc_decode_tile_entry(in, in_len, &hdr, entry, tile_buf);
+            if (qnc_lookup_tile_entry(in, &hdr, tid, &entry) != 0) return -2;
         }
+        if (qnc_decode_tile_entry_ex(in, in_len, &hdr, entry, tile_buf, &tc) != 0) return -2;
         for (int r = 0; r < ylim; r++) memcpy(dst + (size_t)r * stride, tile_buf + (size_t)r * row_bytes, copy_bytes);
     }
     return 0;
@@ -2905,33 +3057,38 @@ int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t ou
 
 int quincet_decode_tile(const uint8_t *in, size_t in_len, int tx, int ty, uint8_t *tile_out) {
     quincet_init();
-    if (!in || !tile_out || in_len < sizeof(QncHeader)) return -1;
-    QncHeader hdr; memcpy(&hdr, in, sizeof(hdr));
-    if (hdr.magic != QUINCET_MAGIC) return -1;
+    if (!in || !tile_out) return -1;
+    QncHeader hdr; int hrc = qnc_check_header(in, in_len, &hdr);
+    if (hrc != 0) return hrc;
     int tiles_x = ((int)hdr.width + 31) / 32, tiles_y = ((int)hdr.height + 31) / 32;
     if (tx < 0 || ty < 0 || tx >= tiles_x || ty >= tiles_y) return -1;
-    uint32_t entry = qnc_lookup_tile_entry(in, &hdr, ty * tiles_x + tx);
-    qnc_decode_tile_entry(in, in_len, &hdr, entry, tile_out);
-    return 0;
+    uint32_t entry;
+    if (qnc_lookup_tile_entry(in, &hdr, ty * tiles_x + tx, &entry) != 0) return -2;
+    return qnc_decode_tile_entry(in, in_len, &hdr, entry, tile_out);
 }
 
 int quincet_decode_crop(const uint8_t *in, size_t in_len, int cx, int cy, int cw, int ch, uint8_t *crop_out) {
     quincet_init();
-    if (!in || !crop_out || in_len < sizeof(QncHeader) || cw <= 0 || ch <= 0) return -1;
-    QncHeader hdr; memcpy(&hdr, in, sizeof(hdr));
-    if (hdr.magic != QUINCET_MAGIC) return -1;
-    if (cx < 0 || cy < 0 || cx + cw > (int)hdr.width || cy + ch > (int)hdr.height) return -1;
+    if (!in || !crop_out || cw <= 0 || ch <= 0) return -1;
+    QncHeader hdr; int hrc = qnc_check_header(in, in_len, &hdr);
+    if (hrc != 0) return hrc;
+    if (cx < 0 || cy < 0 || cx > (int)hdr.width || cy > (int)hdr.height ||
+        cw > (int)hdr.width - cx || ch > (int)hdr.height - cy) return -1;
     int tiles_x = ((int)hdr.width + 31) / 32;
     int bpp_bytes = hdr.channels * (hdr.bit_depth / 8);
     int tx0 = cx / 32, ty0 = cy / 32, tx1 = (cx + cw - 1) / 32, ty1 = (cy + ch - 1) / 32;
+    uint32_t entry;
     if (tx0 == tx1 && ty0 == ty1 && (cx & 31) == 0 && (cy & 31) == 0 && cw == 32 && ch == 32) {
-        qnc_decode_tile_entry(in, in_len, &hdr, qnc_lookup_tile_entry(in, &hdr, ty0 * tiles_x + tx0), crop_out);
-        return 0;
+        if (qnc_lookup_tile_entry(in, &hdr, ty0 * tiles_x + tx0, &entry) != 0) return -2;
+        return qnc_decode_tile_entry(in, in_len, &hdr, entry, crop_out);
     }
     uint8_t tile_buf[1024 * 4];
+    QncTailCache tc;
+    tc.ready = 0;
     for (int ty = ty0; ty <= ty1; ty++) {
         for (int tx = tx0; tx <= tx1; tx++) {
-            qnc_decode_tile_entry(in, in_len, &hdr, qnc_lookup_tile_entry(in, &hdr, ty * tiles_x + tx), tile_buf);
+            if (qnc_lookup_tile_entry(in, &hdr, ty * tiles_x + tx, &entry) != 0) return -2;
+            if (qnc_decode_tile_entry_ex(in, in_len, &hdr, entry, tile_buf, &tc) != 0) return -2;
             int xs = (tx * 32 > cx) ? tx * 32 : cx;
             int xe = ((tx + 1) * 32 < cx + cw) ? (tx + 1) * 32 : (cx + cw);
             int ys = (ty * 32 > cy) ? ty * 32 : cy;
