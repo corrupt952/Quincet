@@ -41,7 +41,7 @@ A `.qnc` stream consists of four contiguous sections:
 +---------------------------------------------------------------+
 ```
 
-> **Decoder Read-Ahead**: The bitstream reader (`QncBitReader`) peeks 64 bits at a time via unaligned 8-byte loads, so a tile payload may be read up to 8 bytes past its last byte. Bits past the end of the stream read as zero. The reference decoder never reads beyond `in_len`: tiles whose payload lies near the end of the stream are copied into a zero-padded buffer before decoding, so callers can pass exactly-sized buffers. Payload offsets are 30-bit, so the encoder fails (returns `0`) if the payload section would exceed 1 GiB.
+> **Decoder Read-Ahead**: The bitstream reader (`QncBitReader`) peeks 64 bits at a time via unaligned 8-byte loads, so a tile payload may be read up to 8 bytes past its last byte. Bits past the end of the stream read as zero. The reference decoder never reads beyond `in_len`, for any input bytes and any `in_len`, valid or damaged: tiles with fewer than 14,240 bytes left in the stream are copied into a zero-padded buffer before decoding, so callers can pass exactly-sized buffers. That window covers the 8,320-byte tile budget plus the longest read one plane can make from any bit pattern. Every plane after the first must start inside the tile budget, and a tile that does not is rejected. The decoder also never writes outside the caller's output buffer or its own local arrays, and it hits no signed overflow or invalid shift. Damaged input either decodes to arbitrary pixels or is rejected with `-2` (see Decoder Return Codes); valid streams decode identically. Payload offsets are 30-bit, so the encoder fails (returns `0`) if the payload section would exceed 1 GiB.
 
 ### 2.1 File Header (`QncHeader`, 20 bytes)
 
@@ -355,9 +355,17 @@ Define `QUINCET_NO_SIMD` before including to force the portable C11 scalar backe
 - `size_t quincet_max_compressed_size(int width, int height, int channels, int bit_depth)` — Returns a safe upper-bound output buffer size in bytes (including the 16-byte decoder guard).
 - `int quincet_get_info(const uint8_t *in, size_t in_len, QuincetInfo *info)` — Parses the 20-byte header in $O(1)$ time. Returns `0` on success, `-1` on invalid magic/size.
 - `size_t quincet_encode(const uint8_t *raw, int width, int height, int channels, int bit_depth, uint8_t *out, size_t out_cap, QuincetStats *stats)` — Encodes a full frame. Returns compressed byte count (`0` on error). `stats` is optional (`NULL` allowed). Thread-safe once `quincet_init()` has run.
-- `int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t out_cap)` — Decodes a full frame into `out_raw`. Returns `0` on success, `-1` on error. Thread-safe.
-- `int quincet_decode_tile(const uint8_t *in, size_t in_len, int tx, int ty, uint8_t *tile_out)` — $O(1)$ single `32 × 32` tile decode into `tile_out` (must hold `1024 * channels * (bit_depth / 8)` bytes). Returns `0` on success, `-1` on error.
-- `int quincet_decode_crop(const uint8_t *in, size_t in_len, int cx, int cy, int cw, int ch, uint8_t *crop_out)` — $O(1)$ arbitrary rectangular crop decode for `(cx, cy, cw, ch)` within image bounds, touching only intersecting `32 × 32` tiles. Returns `0` on success, `-1` on error.
+- `int quincet_decode(const uint8_t *in, size_t in_len, uint8_t *out_raw, size_t out_cap)` — Decodes a full frame into `out_raw`. Returns `0` on success, `-1` on invalid arguments, a short input, a bad magic or an `out_cap` that is too small, and `-2` when the stream itself is structurally invalid (see Decoder Return Codes). On `-2` the contents of `out_raw` are unspecified. Thread-safe.
+- `int quincet_decode_tile(const uint8_t *in, size_t in_len, int tx, int ty, uint8_t *tile_out)` — $O(1)$ single `32 × 32` tile decode into `tile_out` (must hold `1024 * channels * (bit_depth / 8)` bytes). Returns `0` on success, `-1` on invalid arguments or tile coordinates, `-2` on a structurally invalid stream. When the tile payload is rejected, `tile_out` is zero-filled.
+- `int quincet_decode_crop(const uint8_t *in, size_t in_len, int cx, int cy, int cw, int ch, uint8_t *crop_out)` — $O(1)$ arbitrary rectangular crop decode for `(cx, cy, cw, ch)` within image bounds, touching only intersecting `32 × 32` tiles. Returns `0` on success, `-1` on invalid arguments or a crop outside the image, `-2` on a structurally invalid stream (contents of `crop_out` unspecified).
+
+### Decoder Return Codes
+
+| Code | Meaning |
+| :-- | :-- |
+| `0` | Success. |
+| `-1` | Invalid arguments: null pointer, `in_len` shorter than the 20-byte header, bad magic, `out_cap` smaller than the image, or tile or crop coordinates outside the image. |
+| `-2` | Invalid stream. Raised for an unsupported channel and bit-depth pair, a zero width or height, a directory mode above `3`, a global palette or directory that does not fit between the header and `payload_offset`, a `payload_offset` beyond `in_len`, a dictionary or solid-table index outside its table, a tile offset at or beyond `in_len`, a tile whose payload layout leaves the 8,320-byte tile budget, a coset length above 1,792 bytes or shorter than the shifts read, a shift outside `0..14`, a palette with more than 64 colours, a global palette index at or above `gpal_count`, an unknown colour or RGBA mode, or a row-XOR tile whose row mask lacks row 0. |
 
 ---
 
