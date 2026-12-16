@@ -475,6 +475,402 @@ done:
     return failed;
 }
 
+static void dmg_write_hdr(uint8_t *b, uint16_t w, uint16_t h, uint8_t ch, uint8_t bd,
+                          uint8_t dir, uint8_t gpal, uint32_t dict, uint32_t pay_off) {
+    dmg_wr32(b + 0, QUINCET_MAGIC);
+    dmg_wr16(b + 4, w); dmg_wr16(b + 6, h);
+    b[8] = ch; b[9] = bd; b[10] = dir; b[11] = gpal;
+    dmg_wr32(b + 12, dict); dmg_wr32(b + 16, pay_off);
+}
+
+static int dmg_exact_tile_check(const uint8_t *src, size_t len, int tx, int ty, size_t bpp,
+                                int expect_rc, uint8_t *tile_out) {
+    uint8_t *in = (uint8_t *)malloc(len ? len : 1);
+    uint8_t local[QUINCET_TILE_SIZE * QUINCET_TILE_SIZE * 4 + 16];
+    if (!in) return 1;
+    memcpy(in, src, len);
+    memset(local, 0xC3, sizeof(local));
+    int rc = quincet_decode_tile(in, len, tx, ty, local);
+    free(in);
+    int bad = 0;
+    if (expect_rc == 99) { if (!dmg_rc_ok(rc)) bad++; }
+    else if (rc != expect_rc) bad++;
+    if (!dmg_canary_ok(local + 1024u * bpp, sizeof(local) - 1024u * bpp)) bad++;
+    if (rc == -2 && (local[0] != 0 || memcmp(local, local + 1, 1024u * bpp - 1u) != 0)) bad++;
+    if (tile_out) memcpy(tile_out, local, 1024u * bpp);
+    return bad;
+}
+
+static int dmg_exact_full_check(const uint8_t *src, size_t len, int w, int h, size_t bpp,
+                                int expect_rc, uint8_t *out_copy) {
+    size_t raw = (size_t)w * (size_t)h * bpp;
+    uint8_t *in = (uint8_t *)malloc(len ? len : 1);
+    uint8_t *out = (uint8_t *)malloc(raw + 16);
+    if (!in || !out) { free(in); free(out); return 1; }
+    memcpy(in, src, len);
+    memset(out, 0xC3, raw + 16);
+    int rc = quincet_decode(in, len, out, raw);
+    int bad = 0;
+    if (expect_rc == 99) { if (!dmg_rc_ok(rc)) bad++; }
+    else if (rc != expect_rc) bad++;
+    if (!dmg_canary_ok(out + raw, 16)) bad++;
+    if (out_copy) memcpy(out_copy, out, raw);
+    free(in); free(out);
+    return bad;
+}
+
+static void dmg_put_bits(uint8_t *buf, size_t *bitpos, uint64_t val, int nbits) {
+    for (int i = 0; i < nbits; i++) {
+        if ((val >> i) & 1ULL) buf[*bitpos >> 3] |= (uint8_t)(1u << (*bitpos & 7u));
+        (*bitpos)++;
+    }
+}
+
+static void dmg_put_bounded(uint8_t *buf, size_t *bitpos, uint32_t val, uint32_t range) {
+    if (range <= 1u) return;
+    int b = 0;
+    for (uint32_t r = range; r > 1u; r >>= 1) b++;
+    uint32_t t = (2u << b) - range;
+    if (val < t) {
+        dmg_put_bits(buf, bitpos, val, b);
+    } else {
+        uint32_t x = val + t;
+        dmg_put_bits(buf, bitpos, x >> 1, b);
+        dmg_put_bits(buf, bitpos, x & 1u, 1);
+    }
+}
+
+static void dmg_put_dyadic_even(uint8_t *buf, size_t *bitpos, int m, uint32_t E) {
+    if (m <= 1 || E == 0u) return;
+    int half = m >> 1;
+    uint32_t EL = E >> 1;
+    dmg_put_bounded(buf, bitpos, EL, E + 1u);
+    dmg_put_dyadic_even(buf, bitpos, half, EL);
+    dmg_put_dyadic_even(buf, bitpos, m - half, E - EL);
+}
+
+static int run_decoder_edge_tests(void) {
+    int bad = 0;
+
+    /* 1. DICT8 & D8U16 out-of-range checks via quincet_decode (use_dict8_cache) */
+    {
+        uint8_t st[64];
+        /* DICT8: 64x64 Gray8 (4 tiles), dict_size=1, idx8[1]=1 (>= dict_size) */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 64, 64, 1, 8, QUINCET_DIR_DICT8, 0, 1, 28);
+        dmg_wr32(st + 20, 0x80000011u); /* dict[0] = solid 0x11 */
+        st[24] = 0; st[25] = 1; st[26] = 0; st[27] = 0;
+        if (dmg_exact_full_check(st, 28, 64, 64, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: DICT8 full idx >= dict_size\n"); bad++;
+        }
+
+        /* D8U16: 64x64 Gray8 (4 tiles), n_sol=1, dict_size=1, idx8[1]=1 (>= dict_size) */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 64, 64, 1, 8, QUINCET_DIR_D8U16, 0, 1, 31);
+        st[20] = 1; /* n_sol = 1 */
+        dmg_wr32(st + 21, 0x80000022u); /* sol[0] */
+        dmg_wr16(st + 25, 0x8000u);     /* d16[0] -> sol[0] */
+        st[27] = 0; st[28] = 1; st[29] = 0; st[30] = 0;
+        if (dmg_exact_full_check(st, 31, 64, 64, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: D8U16 full idx >= dict_size\n"); bad++;
+        }
+
+        /* D8U16: solid table index out of range (e16 & 0x7FFF == 1 >= n_sol) */
+        st[28] = 0;
+        dmg_wr16(st + 25, 0x8001u);
+        if (dmg_exact_full_check(st, 31, 64, 64, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: D8U16 full solid idx >= n_sol\n"); bad++;
+        }
+    }
+
+    /* 2. use_dict8_cache edge tile (xlim < 32) appearing before full 32x32 tile with same dict id */
+    {
+        /* 40x64 Gray8 (2x2 tiles): (0,0) solid 0x10, (1,0) edge & (0,1) full share dict[1]=solid 0x7A */
+        uint8_t st[64], out[40 * 64];
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 40, 64, 1, 8, QUINCET_DIR_DICT8, 0, 2, 32);
+        dmg_wr32(st + 20, 0x80000010u);
+        dmg_wr32(st + 24, 0x8000007Au);
+        st[28] = 0; st[29] = 1; st[30] = 1; st[31] = 1;
+        if (dmg_exact_full_check(st, 32, 40, 64, 1, 0, out)) {
+            fprintf(stderr, "FAIL edge: DICT8 edge-before-full decode\n"); bad++;
+        } else {
+            int ok = 1;
+            for (int y = 0; y < 64; y++) {
+                for (int x = 0; x < 40; x++) {
+                    uint8_t exp = (y < 32 && x < 32) ? 0x10u : 0x7Au;
+                    if (out[y * 40 + x] != exp) { ok = 0; break; }
+                }
+            }
+            if (!ok) { fprintf(stderr, "FAIL edge: DICT8 edge-before-full pixels\n"); bad++; }
+        }
+    }
+
+    /* 3. Worst-case adversarial payloads at exact avail == need and avail == need - 1 */
+    {
+        uint8_t *buf = (uint8_t *)malloc(20000);
+        if (!buf) return 1;
+
+        /* 3a. OS_MONOID (k_os=64, 32 rows x raw m32=0xFFFFFFFF x 32*6bit) at avail=1280, 1279 & RGBA_OPAQUE 1281, 1280 */
+        memset(buf, 0, 20000);
+        dmg_write_hdr(buf, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(buf + 20, 0u);
+        uint8_t *p = buf + 24;
+        p[0] = 2u; /* QNC_COLOR_OS_MONOID */
+        p[1] = 64u;
+        memset(p + 2, 0x55, 64u * 3u);
+        dmg_wr32(p + 194, 0xFFFFFFFFu);
+        size_t bp = 0;
+        for (int y = 0; y < 32; y++) {
+            dmg_put_bits(p + 198, &bp, 1u, 1);          /* use_hx = 1 */
+            dmg_put_bits(p + 198, &bp, 1u, 1);          /* raw m32 */
+            dmg_put_bits(p + 198, &bp, 0xFFFFFFFFu, 32);
+            dmg_put_bits(p + 198, &bp, 0u, 1);          /* uniform = 0 */
+            for (int x = 0; x < 32; x++) dmg_put_bits(p + 198, &bp, (uint64_t)(x & 63), 6);
+        }
+        if (dmg_exact_tile_check(buf, 24u + 1280u, 0, 0, 3, 0, NULL) ||
+            dmg_exact_tile_check(buf, 24u + 1279u, 0, 0, 3, 0, NULL)) {
+            fprintf(stderr, "FAIL edge: OS_MONOID worst-case boundary\n"); bad++;
+        }
+        memmove(buf + 25, buf + 24, 1280u);
+        buf[24] = 0u; /* QNC_RGBA_OPAQUE */
+        dmg_write_hdr(buf, 32, 32, 4, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        if (dmg_exact_tile_check(buf, 24u + 1281u, 0, 0, 4, 0, NULL) ||
+            dmg_exact_tile_check(buf, 24u + 1280u, 0, 0, 4, 0, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA_OPAQUE OS_MONOID worst-case boundary\n"); bad++;
+        }
+
+        /* 3b. RGB_ROWXOR (row_mask=0xFFFFFFFF, all 32*3 channels mode=4 literal 31B -> 3173B) at avail=3200, 3199 */
+        memset(buf, 0, 20000);
+        dmg_write_hdr(buf, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(buf + 20, 0u);
+        p = buf + 24;
+        p[0] = 3u; /* QNC_COLOR_RGB_ROWXOR */
+        dmg_wr32(p + 1, 0xFFFFFFFFu);
+        size_t pos = 5;
+        for (int y = 0; y < 32; y++) {
+            for (int c = 0; c < 3; c++) {
+                p[pos++] = 10u;
+                p[pos++] = 4u; /* literal 31 bytes */
+                memset(p + pos, 1, 31); pos += 31;
+            }
+        }
+        if (dmg_exact_tile_check(buf, 24u + 3200u, 0, 0, 3, 0, NULL) ||
+            dmg_exact_tile_check(buf, 24u + 3199u, 0, 0, 3, 0, NULL)) {
+            fprintf(stderr, "FAIL edge: RGB_ROWXOR worst-case boundary\n"); bad++;
+        }
+        memmove(buf + 25, buf + 24, 3200u);
+        buf[24] = 0u; /* QNC_RGBA_OPAQUE */
+        dmg_write_hdr(buf, 32, 32, 4, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        if (dmg_exact_tile_check(buf, 24u + 3201u, 0, 0, 4, 0, NULL) ||
+            dmg_exact_tile_check(buf, 24u + 3200u, 0, 0, 4, 0, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA_OPAQUE RGB_ROWXOR worst-case boundary\n"); bad++;
+        }
+
+        /* 3c. Gray16 & Gray8 worst-case plane (clen=1792 and clen=0, all s=14, M0..M4=64) at avail=5912, 5911 */
+        for (int bd = 8; bd <= 16; bd += 8) {
+            for (int clen_mode = 0; clen_mode < 2; clen_mode++) {
+                uint16_t clen = clen_mode ? 0u : 1792u;
+                memset(buf, 0, 20000);
+                dmg_write_hdr(buf, 32, 32, 1, (uint8_t)bd, QUINCET_DIR_FLAT32, 0, 0, 24);
+                dmg_wr32(buf + 20, 0u);
+                p = buf + 24;
+                size_t hdr_sz = (bd == 16) ? 8u : 6u;
+                dmg_wr16(p + hdr_sz - 4u, 0xFFFFu); /* active_mask */
+                dmg_wr16(p + hdr_sz - 2u, clen);
+                uint8_t *bs = p + hdr_sz + clen;
+                bp = 0;
+                for (int b = 0; b < 16; b++) {
+                    dmg_put_bits(bs, &bp, 1u, 1); /* split = 1 */
+                    for (int g = 0; g < 4; g++) dmg_put_bits(bs, &bp, 0x3u | (14u << 3), 7); /* literal s=14 */
+                    dmg_put_bits(bs, &bp, 0u, 1); /* raw mask0 */
+                    dmg_put_bits(bs, &bp, 0xFFFFFFFFu, 32); dmg_put_bits(bs, &bp, 0xFFFFFFFFu, 32);
+                    dmg_put_bits(bs, &bp, 0u, 32); dmg_put_bits(bs, &bp, 0u, 32); /* sign64 */
+                    dmg_put_bits(bs, &bp, 0xFu, 4); /* n_layers = 3 */
+                    for (int l = 0; l < 4; l++) {
+                        dmg_put_bits(bs, &bp, 0u, 1); /* raw submask */
+                        dmg_put_bits(bs, &bp, 0xFFFFFFFFu, 32); dmg_put_bits(bs, &bp, 0xFFFFFFFFu, 32);
+                    }
+                    dmg_put_bits(bs, &bp, 3u, 2); /* large E_rem */
+                    uint32_t erem = (bd == 16) ? 0xFFFFFu : 0xFFFFu;
+                    dmg_put_bits(bs, &bp, erem, (bd == 16) ? 20 : 16);
+                    dmg_put_dyadic_even(bs, &bp, 64, erem);
+                }
+                int exp_rc = clen_mode ? -2 : 0;
+                if (dmg_exact_tile_check(buf, 24u + 5912u, 0, 0, (size_t)(bd / 8), exp_rc, NULL) ||
+                    dmg_exact_tile_check(buf, 24u + 5911u, 0, 0, (size_t)(bd / 8), exp_rc, NULL)) {
+                    fprintf(stderr, "FAIL edge: Gray%d clen=%u worst-case boundary\n", bd, clen); bad++;
+                }
+            }
+        }
+        free(buf);
+    }
+
+    /* 4. QncTailCache fallback paths (off < tc->base, and rel + need > tc->padded_len) */
+    {
+        /* 4a. off < tc->base: 64x32 RGB8 FLAT32, tile0 at off=16 (OS_MONOID solid-like), tile1 at off=0 */
+        uint8_t st[64], out[64 * 32 * 3], crop[64 * 32 * 3];
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 64, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 28);
+        dmg_wr32(st + 20, 16u); /* tile 0 -> off=16 (avail=16 < 1280, sets tc.base = 28+16) */
+        dmg_wr32(st + 24, 0u);  /* tile 1 -> off=0  (off < tc.base -> fallback!) */
+        /* Payload at off=0 (tile 1): OS_MONOID k_os=1, pal=(0x11,0x22,0x33), row_nz_mask=0 */
+        st[28] = 2u; st[29] = 1u; st[30] = 0x11u; st[31] = 0x22u; st[32] = 0x33u;
+        dmg_wr32(st + 33, 0u);
+        /* Payload at off=16 (tile 0): OS_MONOID k_os=1, pal=(0xAA,0xBB,0xCC), row_nz_mask=0 */
+        st[44] = 2u; st[45] = 1u; st[46] = 0xAAu; st[47] = 0xBBu; st[48] = 0xCCu;
+        dmg_wr32(st + 49, 0u);
+        if (dmg_exact_full_check(st, 60, 64, 32, 3, 0, out)) {
+            fprintf(stderr, "FAIL edge: QncTailCache off < tc->base full\n"); bad++;
+        } else if (out[0] != 0xAAu || out[1] != 0xBBu || out[2] != 0xCCu ||
+                   out[32 * 3 + 0] != 0x11u || out[32 * 3 + 1] != 0x22u || out[32 * 3 + 2] != 0x33u) {
+            fprintf(stderr, "FAIL edge: QncTailCache off < tc->base pixels\n"); bad++;
+        }
+        uint8_t *in60 = (uint8_t *)malloc(60);
+        if (in60) {
+            memcpy(in60, st, 60);
+            if (quincet_decode_crop(in60, 60, 0, 0, 64, 32, crop) != 0 || memcmp(out, crop, sizeof(out)) != 0) {
+                fprintf(stderr, "FAIL edge: QncTailCache off < tc->base crop\n"); bad++;
+            }
+            free(in60);
+        }
+
+        /* 4b. rel + need > tc->padded_len: tile0 OS_MONOID (need=1280), tile1 YCOCG3 (need=14240) at off1 > off0 */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 64, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 28);
+        dmg_wr32(st + 20, 0u);  /* tile 0: OS_MONOID -> tc.padded_len = avail + 1280 */
+        dmg_wr32(st + 24, 16u); /* tile 1: YCOCG3 (need=14240 -> rel + need > padded_len -> fallback!) */
+        st[28] = 2u; st[29] = 1u; st[30] = 0x44u; st[31] = 0x55u; st[32] = 0x66u;
+        dmg_wr32(st + 33, 0u);
+        /* Payload at off=16 (tile 1): YCOCG3 with 3 zero planes (dc=0, active_mask=0, clen=0 -> 6B each = 19B total) */
+        st[44] = 0u; /* QNC_COLOR_YCOCG3 */
+        /* 3 planes all zero bytes (dc=0, active_mask=0, clen=0) -> RGB (0,0,0) */
+        if (dmg_exact_full_check(st, 63, 64, 32, 3, 0, out)) {
+            fprintf(stderr, "FAIL edge: QncTailCache rel+need > padded_len full\n"); bad++;
+        } else if (out[0] != 0x44u || out[1] != 0x55u || out[2] != 0x66u ||
+                   out[32 * 3 + 0] != 0u || out[32 * 3 + 1] != 0u || out[32 * 3 + 2] != 0u) {
+            fprintf(stderr, "FAIL edge: QncTailCache rel+need > padded_len pixels\n"); bad++;
+        }
+        uint8_t *in63 = (uint8_t *)malloc(63);
+        if (in63) {
+            memcpy(in63, st, 63);
+            if (quincet_decode_crop(in63, 63, 0, 0, 64, 32, crop) != 0 || memcmp(out, crop, sizeof(out)) != 0) {
+                fprintf(stderr, "FAIL edge: QncTailCache rel+need > padded_len crop\n"); bad++;
+            }
+            free(in63);
+        }
+    }
+
+    /* 5. qnc_tile_window_needed mode boundaries (RGBA_SOLID_RGBA, RGBA_OPAQUE, invalid modes) */
+    {
+        uint8_t st[32], tile[1024 * 4];
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 4, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(st + 20, 0u);
+        st[24] = 2u; st[25] = 0x12u; st[26] = 0x34u; st[27] = 0x56u; st[28] = 0x78u; /* QNC_RGBA_SOLID_RGBA */
+        if (dmg_exact_tile_check(st, 29, 0, 0, 4, 0, tile) ||
+            tile[0] != 0x12u || tile[1] != 0x34u || tile[2] != 0x56u || tile[3] != 0x78u) {
+            fprintf(stderr, "FAIL edge: RGBA_SOLID_RGBA avail=5\n"); bad++;
+        }
+        if (dmg_exact_tile_check(st, 28, 0, 0, 4, 0, tile) ||
+            tile[0] != 0x12u || tile[1] != 0x34u || tile[2] != 0x56u || tile[3] != 0x00u) {
+            fprintf(stderr, "FAIL edge: RGBA_SOLID_RGBA avail=4\n"); bad++;
+        }
+        if (dmg_exact_tile_check(st, 25, 0, 0, 4, 0, tile) ||
+            tile[0] != 0u || tile[1] != 0u || tile[2] != 0u || tile[3] != 0u) {
+            fprintf(stderr, "FAIL edge: RGBA_SOLID_RGBA avail=1\n"); bad++;
+        }
+        if (dmg_exact_tile_check(st, 24, 0, 0, 4, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA_SOLID_RGBA avail=0\n"); bad++;
+        }
+
+        /* RGBA_OPAQUE avail=1 (zero-padded cmode=0 YCOCG3 -> valid zero tile) & avail=2 bad cmode=5 */
+        st[24] = 0u; /* QNC_RGBA_OPAQUE */
+        if (dmg_exact_tile_check(st, 25, 0, 0, 4, 0, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA_OPAQUE avail=1\n"); bad++;
+        }
+        st[25] = 5u; /* invalid cmode */
+        if (dmg_exact_tile_check(st, 26, 0, 0, 4, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA_OPAQUE avail=2 invalid cmode\n"); bad++;
+        }
+        st[24] = 3u; /* invalid amode */
+        if (dmg_exact_tile_check(st, 25, 0, 0, 4, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGBA invalid amode avail=1\n"); bad++;
+        }
+        dmg_write_hdr(st, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        st[24] = 5u; /* invalid cmode */
+        if (dmg_exact_tile_check(st, 25, 0, 0, 3, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGB invalid cmode avail=1\n"); bad++;
+        }
+    }
+
+    /* 6. Explicit -2 + zero-fill assertions for individual invalid stream conditions */
+    {
+        uint8_t st[64];
+        /* 6a. Gray8 clen = QNC_CLEN_MAX + 1 (1793) */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 1, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(st + 20, 0u);
+        dmg_wr16(st + 28, 1793u);
+        if (dmg_exact_tile_check(st, 32, 0, 0, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: Gray8 clen=1793\n"); bad++;
+        }
+
+        /* 6b. Gray8 s = 15 (QNC_SHIFT_MAX + 1): active_mask=1, split=0, literal s=15 */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 1, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(st + 20, 0u);
+        dmg_wr16(st + 26, 1u); /* active_mask = 1 */
+        dmg_wr16(st + 28, 0u); /* clen = 0 */
+        size_t bp = 0;
+        dmg_put_bits(st + 30, &bp, 0u, 1);            /* split = 0 */
+        dmg_put_bits(st + 30, &bp, 0x3u | (15u << 3), 7); /* literal s = 15 */
+        if (dmg_exact_tile_check(st, 40, 0, 0, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: Gray8 s=15\n"); bad++;
+        }
+
+        /* 6c. Gray8 s = -1 (negative delta from s_prev=0): split=0, ds=-1 (0x5, 3 bits) */
+        memset(st + 30, 0, 10); bp = 0;
+        dmg_put_bits(st + 30, &bp, 0u, 1);   /* split = 0 */
+        dmg_put_bits(st + 30, &bp, 0x5u, 3); /* ds = -1 -> s = -1 */
+        if (dmg_exact_tile_check(st, 40, 0, 0, 1, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: Gray8 s=-1\n"); bad++;
+        }
+
+        /* 6d. RGB8 OS_MONOID k_os = 65 */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(st + 20, 0u);
+        st[24] = 2u; st[25] = 65u;
+        if (dmg_exact_tile_check(st, 32, 0, 0, 3, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGB8 OS_MONOID k_os=65\n"); bad++;
+        }
+
+        /* 6e. RGB8 OS_MONOID_GPAL gi >= gpal_count */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 2, 0, 30); /* 20 + 6 + 4 = 30 */
+        dmg_wr32(st + 26, 0u);
+        st[30] = 4u; st[31] = 1u; st[32] = 2u; /* k_os=1, gi=2 >= gpal_count=2 */
+        if (dmg_exact_tile_check(st, 40, 0, 0, 3, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGB8 GPAL gi >= gpal_count\n"); bad++;
+        }
+
+        /* 6f. RGB8 RGB_ROWXOR missing row 0 (row_mask & 1 == 0) */
+        memset(st, 0, sizeof(st));
+        dmg_write_hdr(st, 32, 32, 3, 8, QUINCET_DIR_FLAT32, 0, 0, 24);
+        dmg_wr32(st + 20, 0u);
+        st[24] = 3u;
+        dmg_wr32(st + 25, 0xFFFFFFFEu);
+        if (dmg_exact_tile_check(st, 40, 0, 0, 3, -2, NULL)) {
+            fprintf(stderr, "FAIL edge: RGB8 ROWXOR missing row 0\n"); bad++;
+        }
+    }
+
+    if (bad) return 1;
+    puts("PASS decoder edge cases (DICT8/D8U16 full, worst-case reach bounds, tail cache fallbacks, error codes)");
+    return 0;
+}
+
 static int run_damage_suite(void) {
     static const DmgImg imgs[] = {
         {"Gray8 noise", 128, 128, 1, 8, 0}, {"Gray8 gradient", 100, 70, 1, 8, 1},
@@ -494,7 +890,7 @@ static int run_damage_suite(void) {
     for (int i = 0; i < 3; i++)
         if (!g_dmg_amode_seen[i]) { fprintf(stderr, "FAIL damage: RGBA mode %d not covered\n", i); return 1; }
     puts("PASS damaged input (truncation, tile overwrite, u16 fields, byte flips, header and directory)");
-    return 0;
+    return run_decoder_edge_tests();
 }
 
 static int run_suite(void) {
