@@ -1,5 +1,27 @@
 cmake_minimum_required(VERSION 3.16)
-project(quincet VERSION 1.0.0 LANGUAGES C)
+
+set(QUINCET_VERSION "" CACHE STRING "Override project version (default: derived from git tag)")
+if(NOT QUINCET_VERSION)
+    find_package(Git QUIET)
+    if(Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --abbrev=0 --match "v[0-9]*.[0-9]*.[0-9]*"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE _quincet_git_tag
+            RESULT_VARIABLE _quincet_git_rc
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(_quincet_git_rc EQUAL 0 AND _quincet_git_tag MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+)")
+            set(QUINCET_VERSION "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+endif()
+if(NOT QUINCET_VERSION)
+    set(QUINCET_VERSION "0.0.0")
+endif()
+
+project(quincet VERSION ${QUINCET_VERSION} LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
