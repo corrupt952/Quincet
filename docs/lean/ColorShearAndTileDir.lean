@@ -104,6 +104,36 @@ theorem fracSL3Z_fdiv_bijective (α β γ : Int) :
     rw [hr]
     omega
 
+/-- Plane-ordered forward fractional $SL(3, \mathbb{Z})$ shear matching `qnc_color_fracsl3z_fwd`
+    in `include/quincet.h` (`p0 = g`, `p1 = r'`, `p2 = b'`). -/
+def fracSL3Z_plane_fwd (α β γ : Int) (rgb : Int × Int × Int) : Int × Int × Int :=
+  let (r, g, b) := rgb
+  let r' := r - Int.fdiv (α * g + 8) 16
+  let b' := b - Int.fdiv (β * g + γ * r' + 8) 16
+  (g, r', b')
+
+/-- Exact inverse of `fracSL3Z_plane_fwd` matching `qnc_color_inv_store_rgb8` (`QNC_COLOR_FRACSL3Z`). -/
+def fracSL3Z_plane_inv (α β γ : Int) (p012 : Int × Int × Int) : Int × Int × Int :=
+  let (g, r', b') := p012
+  let r := r' + Int.fdiv (α * g + 8) 16
+  let b := b' + Int.fdiv (β * g + γ * r' + 8) 16
+  (r, g, b)
+
+/-- Exact two-sided bijectivity of plane-ordered `(p0=G, p1=R', p2=B')` fractional $SL(3, \mathbb{Z})$ shear. -/
+theorem fracSL3Z_plane_bijective (α β γ : Int) :
+    (∀ rgb : Int × Int × Int, fracSL3Z_plane_inv α β γ (fracSL3Z_plane_fwd α β γ rgb) = rgb) ∧
+    (∀ p012 : Int × Int × Int, fracSL3Z_plane_fwd α β γ (fracSL3Z_plane_inv α β γ p012) = p012) := by
+  constructor
+  · intro ⟨r, g, b⟩
+    simp only [fracSL3Z_plane_fwd, fracSL3Z_plane_inv, Prod.mk.injEq]
+    refine ⟨by omega, trivial, by omega⟩
+  · intro ⟨g, r', b'⟩
+    simp only [fracSL3Z_plane_fwd, fracSL3Z_plane_inv, Prod.mk.injEq]
+    have hr : r' + Int.fdiv (α * g + 8) 16 - Int.fdiv (α * g + 8) 16 = r' := by omega
+    refine ⟨trivial, hr, ?_⟩
+    rw [hr]
+    omega
+
 /-- The two-parameter specialization of `fracSL3Z_bijective` with `γ = 0`. -/
 theorem fracSL3Z_2param_bijective (α β : Int) :
     (∀ rgb : Int × Int × Int, fracSL3Z_inv α β 0 (fracSL3Z_fwd α β 0 rgb) = rgb) ∧
@@ -504,6 +534,7 @@ end Quincet.Proofs.ColorShearAndTileDir
 #print axioms Quincet.Proofs.ColorShearAndTileDir.fracSL3Z_right_inv
 #print axioms Quincet.Proofs.ColorShearAndTileDir.fracSL3Z_bijective
 #print axioms Quincet.Proofs.ColorShearAndTileDir.fracSL3Z_fdiv_bijective
+#print axioms Quincet.Proofs.ColorShearAndTileDir.fracSL3Z_plane_bijective
 #print axioms Quincet.Proofs.ColorShearAndTileDir.fracSL3Z_2param_bijective
 #print axioms Quincet.Proofs.ColorShearAndTileDir.rank2Lift_left_inv
 #print axioms Quincet.Proofs.ColorShearAndTileDir.rank2Lift_right_inv

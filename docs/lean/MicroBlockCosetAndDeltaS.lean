@@ -13,7 +13,7 @@ Verified in pure Lean 4 (`import Init` only, 0 errors, 0 warnings, 0 `sorry`, 0 
     `deltaS_kraft_sum`, `deltaS_kraft_le`, `deltaS_codeword_lengths`, `deltaS_prefix_free`,
     `deltaSEncodeSeq`, `deltaSDecodeSeq`, `deltaS_seq_left_inv`, `deltaS_seq_right_inv`,
     `deltaS_seq_bijective`)
-3. Exact `YCoCg-3` `ediv3` Multiply-Shift Identity & Bijectivity (`bench_cubic_mk.c:724`)
+3. Exact `YCoCg-3` `ediv3` Multiply-Shift Identity & Bijectivity (`include/quincet.h`)
    (`ediv3MulShift`, `ediv3MulShiftU16`, `ediv3_mul_shift_eq_wide`, `ediv3_mul_shift_eq`,
     `ediv3_mul_shift_u16_eq`, `ycocg3Fwd`, `ycocg3Inv`, `ycocg3Fdiv3Fwd`,
     `ycocg3_left_inv`, `ycocg3_right_inv`, `ycocg3_exact_bijective`,
@@ -227,6 +227,107 @@ theorem coset16_bijective (s : Nat) : Bijective (encode16Sub s) := by
     apply Subtype.ext
     exact coset16_right_inv s c hc
 
+/-! ### Centered 16-Element Micro-Block Coset Split & 64-Element Superblock `active_mask` (Exact C Match) -/
+
+/-- Centered unsigned-residue coset split for a 16-element micro-block matching `qnc_encode_plane_i16`/`i32`
+    in `include/quincet.h`: for `s = 0`, `q = x, r_u = 0`; for `s ≥ 1`, `sh = x + 2^(s-1)`,
+    `q = ⌊sh / 2^s⌋`, `r_u = sh mod 2^s ∈ [0, 2^s)`. -/
+def encode16Centered (s : Nat) (blk : Block16) : (Fin 16 → Int) × (Fin 16 → Int) :=
+  if s = 0 then
+    (blk, fun _ => 0)
+  else
+    let d : Int := ((2 ^ s : Nat) : Int)
+    let half : Int := ((2 ^ (s - 1) : Nat) : Int)
+    (fun i => Int.fdiv (blk i + half) d, fun i => Int.fmod (blk i + half) d)
+
+/-- Exact inverse matching `qnc_decode_plane_i16`/`i32`: `x = q * 2^s + r_u - 2^(s-1)`. -/
+def decode16Centered (s : Nat) (qr : (Fin 16 → Int) × (Fin 16 → Int)) : Block16 :=
+  if s = 0 then
+    qr.1
+  else
+    let d : Int := ((2 ^ s : Nat) : Int)
+    let half : Int := ((2 ^ (s - 1) : Nat) : Int)
+    fun i => qr.1 i * d + qr.2 i - half
+
+theorem encode16Centered_rem_bounds (s : Nat) (hs : 1 ≤ s) (blk : Block16) (i : Fin 16) :
+    0 ≤ (encode16Centered s blk).2 i ∧ (encode16Centered s blk).2 i < ((2 ^ s : Nat) : Int) := by
+  have hs0 : s ≠ 0 := by omega
+  unfold encode16Centered
+  simp only [hs0, ↓reduceIte]
+  have hd : 0 < ((2 ^ s : Nat) : Int) := pow2_pos_int s
+  rw [fmod_eq_mod_pos _ _ hd]
+  exact ⟨Int.emod_nonneg _ (Int.ne_of_gt hd), Int.emod_lt_of_pos _ hd⟩
+
+theorem coset16Centered_left_inv (s : Nat) (blk : Block16) :
+    decode16Centered s (encode16Centered s blk) = blk := by
+  unfold encode16Centered decode16Centered
+  split
+  · rfl
+  · dsimp only
+    funext i
+    have h := fdiv_mul_add_fmod_pos (blk i + ((2 ^ (s - 1) : Nat) : Int)) ((2 ^ s : Nat) : Int) (pow2_pos_int s)
+    omega
+
+theorem coset16Centered_right_inv (s : Nat) (q r_u : Fin 16 → Int)
+    (hr : (s = 0 ∧ ∀ i, r_u i = 0) ∨ (1 ≤ s ∧ ∀ i, 0 ≤ r_u i ∧ r_u i < ((2 ^ s : Nat) : Int))) :
+    encode16Centered s (decode16Centered s (q, r_u)) = (q, r_u) := by
+  rcases hr with ⟨rfl, hr0⟩ | ⟨hs, hrb⟩
+  · unfold encode16Centered decode16Centered
+    simp only [↓reduceIte]
+    apply Prod.ext
+    · rfl
+    · funext i; exact (hr0 i).symm
+  · have hs0 : s ≠ 0 := by omega
+    unfold encode16Centered decode16Centered
+    simp only [hs0, ↓reduceIte]
+    apply Prod.ext
+    · funext i
+      dsimp only
+      have hsimp : q i * ((2 ^ s : Nat) : Int) + r_u i - ((2 ^ (s - 1) : Nat) : Int) + ((2 ^ (s - 1) : Nat) : Int) =
+          q i * ((2 ^ s : Nat) : Int) + r_u i := by omega
+      rw [hsimp]
+      exact fdiv_mul_add_eq (q i) (r_u i) _ (hrb i).1 (hrb i).2
+    · funext i
+      dsimp only
+      have hsimp : q i * ((2 ^ s : Nat) : Int) + r_u i - ((2 ^ (s - 1) : Nat) : Int) + ((2 ^ (s - 1) : Nat) : Int) =
+          q i * ((2 ^ s : Nat) : Int) + r_u i := by omega
+      rw [hsimp]
+      exact fmod_mul_add_eq (q i) (r_u i) _ (hrb i).1 (hrb i).2
+
+/-- 64-element superblock (4 × 16 micro-blocks) with `active_mask` zero-skip matching
+    `qnc_encode_plane_i16`/`i32` (`nz_tot == 0` skips the entire 64-element superblock). -/
+abbrev SuperBlock64 := Fin 4 → Block16
+
+def isAllZero64 (sb : SuperBlock64) : Bool :=
+  (List.finRange 4).all (fun g => isAllZero16 (sb g))
+
+def encode64Centered (effS : Fin 4 → Nat) (sb : SuperBlock64) :
+    Option (Fin 4 → (Fin 16 → Int) × (Fin 16 → Int)) :=
+  if isAllZero64 sb then none
+  else some (fun g => encode16Centered (effS g) (sb g))
+
+def decode64Centered (effS : Fin 4 → Nat)
+    (enc : Option (Fin 4 → (Fin 16 → Int) × (Fin 16 → Int))) : SuperBlock64 :=
+  match enc with
+  | none => fun _ _ => 0
+  | some gs => fun g => decode16Centered (effS g) (gs g)
+
+theorem coset64Centered_left_inv (effS : Fin 4 → Nat) (sb : SuperBlock64) :
+    decode64Centered effS (encode64Centered effS sb) = sb := by
+  unfold encode64Centered decode64Centered
+  cases hz : isAllZero64 sb with
+  | true =>
+    simp only [↓reduceIte]
+    unfold isAllZero64 at hz
+    rw [List.all_eq_true] at hz
+    funext g i
+    have hg := hz g (List.mem_finRange g)
+    exact ((isAllZero16_eq_true_iff (sb g)).mp hg i).symm
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    funext g
+    exact coset16Centered_left_inv (effS g) (sb g)
+
 /-! ## 2. Neighbor-Delta `Δs` Scale Predictor Bijectivity & Prefix-Free Kraft Inequality -/
 
 /-- Six symbols of the neighbor-delta `Δs` scale-predictor code. -/
@@ -243,37 +344,39 @@ inductive DeltaSSym where
 def allDeltaSSyms : List DeltaSSym :=
   [.zero, .pos1, .neg1, .pos2, .neg2, .esc]
 
-/-- Target codeword lengths `[1, 3, 3, 5, 5, 4]` for `{0, +1, -1, +2, -2, esc}`. -/
-def deltaSPrefixLens : List Nat := [1, 3, 3, 5, 5, 4]
+/-- Target codeword lengths `[1, 3, 3, 4, 4, 3]` for `{0, +1, -1, +2, -2, esc}`
+    matching `qnc_bw_put_delta_s` / `g_qnc_ds_lut` in `include/quincet.h`. -/
+def deltaSPrefixLens : List Nat := [1, 3, 3, 4, 4, 3]
 
-/-- Concrete binary prefix-free codewords matching lengths `[1, 3, 3, 5, 5, 4]`:
-    - `0`   ↦ `0`     (len 1)
-    - `+1`  ↦ `100`   (len 3)
-    - `-1`  ↦ `101`   (len 3)
-    - `+2`  ↦ `11010` (len 5)
-    - `-2`  ↦ `11011` (len 5)
-    - `esc` ↦ `1100`  (len 4) -/
+/-- Concrete LSB-first binary prefix-free codewords matching `include/quincet.h`
+    (`qnc_bw_put_delta_s` / `g_qnc_ds_lut`, lengths `[1, 3, 3, 4, 4, 3]`):
+    - `0`   ↦ `0x0` = `0`    (len 1)
+    - `+1`  ↦ `0x1` = `100`  (len 3)
+    - `-1`  ↦ `0x5` = `101`  (len 3)
+    - `+2`  ↦ `0x7` = `1110` (len 4)
+    - `-2`  ↦ `0xF` = `1111` (len 4)
+    - `esc` ↦ `0x3` = `110`  (len 3; followed by 4-bit raw `s` in stream) -/
 def deltaSCodeword : DeltaSSym → List Bool
   | .zero => [false]
   | .pos1 => [true, false, false]
   | .neg1 => [true, false, true]
-  | .pos2 => [true, true, false, true, false]
-  | .neg2 => [true, true, false, true, true]
-  | .esc  => [true, true, false, false]
+  | .pos2 => [true, true, true, false]
+  | .neg2 => [true, true, true, true]
+  | .esc  => [true, true, false]
 
 /-- Scaled Kraft sum numerator `∑ 2^(maxLen - l_i)` over a list of codeword lengths. -/
 def kraftNumerator (maxLen : Nat) (lens : List Nat) : Nat :=
   (lens.map (fun l => 2 ^ (maxLen - l))).foldl (· + ·) 0
 
-/-- Exact Kraft sum: `1/2 + 2/8 + 2/32 + 1/16 = 28/32`. -/
-theorem deltaS_kraft_sum : kraftNumerator 5 deltaSPrefixLens = 28 := by
+/-- Exact Kraft sum: `1/2 + 2/8 + 2/16 + 1/8 = 16/16 = 1` (complete prefix code). -/
+theorem deltaS_kraft_sum : kraftNumerator 4 deltaSPrefixLens = 16 := by
   decide
 
-/-- Kraft inequality holds strictly: `28 ≤ 32 = 2^5`. -/
-theorem deltaS_kraft_le : kraftNumerator 5 deltaSPrefixLens ≤ 2 ^ 5 := by
+/-- Kraft inequality holds tightly: `16 ≤ 16 = 2^4`. -/
+theorem deltaS_kraft_le : kraftNumerator 4 deltaSPrefixLens ≤ 2 ^ 4 := by
   decide
 
-/-- Every concrete codeword has its exact specified bit length `[1, 3, 3, 5, 5, 4]`. -/
+/-- Every concrete codeword has its exact specified bit length `[1, 3, 3, 4, 4, 3]`. -/
 theorem deltaS_codeword_lengths :
     allDeltaSSyms.map (fun s => (deltaSCodeword s).length) = deltaSPrefixLens := by
   decide
@@ -324,9 +427,9 @@ theorem deltaS_seq_bijective (init : Int) : Bijective (deltaSEncodeSeq init) := 
   · intro ds
     exact ⟨deltaSDecodeSeq init ds, deltaS_seq_right_inv init ds⟩
 
-/-! ## 3. Exact `YCoCg-3` `ediv3` Multiply-Shift Identity & Bijectivity (`bench_cubic_mk.c:724`) -/
+/-! ## 3. Exact `YCoCg-3` `ediv3` Multiply-Shift Identity & Bijectivity (`include/quincet.h`) -/
 
-/-- Branchless AVX2/scalar `ediv3` multiply-shift from `bench_cubic_mk.c:724`:
+/-- Branchless AVX2/NEON/scalar `ediv3` multiply-shift from `qnc_ediv3_i16_scalar` in `include/quincet.h`:
     `((cg + 1023) * 21846) >> 16 - 341`. -/
 def ediv3MulShift (cg : Int) : Int :=
   Int.fdiv ((cg + 1023) * 21846) 65536 - 341
@@ -355,8 +458,8 @@ theorem ediv3_mul_shift_u16_eq (cg : Int) (hlo : -1023 ≤ cg) (hhi : cg ≤ 102
   rw [fdiv_eq_div_pos cg 3 (by decide)]
   omega
 
-/-- Forward `YCoCg-3` transform using the exact AVX2 multiply-shift `ediv3MulShift`
-    (`bench_cubic_mk.c:733-747`). -/
+/-- Forward `YCoCg-3` transform using the exact multiply-shift `ediv3MulShift`
+    (`qnc_color_ycocg3_fwd` in `include/quincet.h`). -/
 def ycocg3Fwd (rgb : Int × Int × Int) : Int × Int × Int :=
   let (r, g, b) := rgb
   let co := r - b
@@ -365,8 +468,8 @@ def ycocg3Fwd (rgb : Int × Int × Int) : Int × Int × Int :=
   let y  := t + ediv3MulShift cg
   (y, co, cg)
 
-/-- Inverse `YCoCg-3` transform using the exact AVX2 multiply-shift `ediv3MulShift`
-    (`bench_cubic_mk.c:5715-5722`). -/
+/-- Inverse `YCoCg-3` transform using the exact multiply-shift `ediv3MulShift`
+    (`qnc_color_inv_store_rgb8` in `include/quincet.h`). -/
 def ycocg3Inv (ycocg : Int × Int × Int) : Int × Int × Int :=
   let (y, co, cg) := ycocg
   let t := y - ediv3MulShift cg
@@ -454,6 +557,10 @@ theorem ycocg3_rgb10_matches_fdiv3 (r g b : Int)
 #print axioms coset16_adaptive_left_inv
 #print axioms coset16_right_inv
 #print axioms coset16_bijective
+#print axioms encode16Centered_rem_bounds
+#print axioms coset16Centered_left_inv
+#print axioms coset16Centered_right_inv
+#print axioms coset64Centered_left_inv
 #print axioms deltaS_kraft_sum
 #print axioms deltaS_kraft_le
 #print axioms deltaS_codeword_lengths

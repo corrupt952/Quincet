@@ -292,23 +292,23 @@ For each active 64-coefficient superblock (4 micro-blocks `g ∈ {0,1,2,3}`):
 | Delta `ds = s - s_prev` | Code Bits (LSB-first) | Hex Value | Bit Length |
 | :---: | :--- | :---: | :---: |
 | `0` | `0` | `0x0` | `1` |
-| `+1` | `001` | `0x1` | `3` |
+| `+1` | `100` | `0x1` | `3` |
 | `-1` | `101` | `0x5` | `3` |
-| `+2` | `0111` | `0x7` | `4` |
+| `+2` | `1110` | `0x7` | `4` |
 | `-2` | `1111` | `0xF` | `4` |
-| Escape (any other) | `011` + 4-bit raw `s` | `0x3 \| (s << 3)` | `7` |
+| Escape (any other) | `110` + 4-bit raw `s` | `0x3 \| (s << 3)` | `7` |
 
 ### 5.2 64-Element Quotient Bitstream
 
 For each active 64-coefficient superblock, the 64 quotients `q[0..63]` are decomposed into bitmasks `mask0` (`|q| >= 1`), `sign64` (`q < 0`), and nested magnitude masks `m2` (`|q| >= 2`), `m3` (`|q| >= 3`), `m4` (`|q| >= 4`), `m5` (`|q| >= 5`):
 
 1. **Support Mask (`mask0`)**:
-   - `01` (`0x1`, 2 bits): All 64 quotients are zero (`M0 = 0`); superblock ends here.
+   - `10` (`0x1`, 2 bits, LSB-first): All 64 quotients are zero (`M0 = 0`); superblock ends here.
    - `0` (1 bit) + 64 raw bits: Uncompressed `mask0` (65 bits total).
    - `11` (`0x3`, 2 bits) + 1-bit `use_dense` + eight 8-bit $C(8,M)$ combinadic codes (Section 5.3). Chosen whenever `3 + comb_cost < 65`.
 2. **Signs**: `M0 = popcount(mask0)` bits of `pext(sign64, mask0)`.
 3. **Magnitude Depth Prefix (`max_q`)**:
-   - `10` (`0x1`, 2 bits): Ternary (`|q| <= 1` everywhere; no further bits).
+   - `10` (`0x1`, 2 bits, LSB-first): Ternary (`|q| <= 1` everywhere; no further bits).
    - `0` (`0x0`, 1 bit): `n_layers = 0` (`max |q| == 2`; emit `m2` inside `mask0`).
    - `110` (`0x3`, 3 bits): `n_layers = 1` (`max |q| == 3`; emit `m2, m3`).
    - `1110` (`0x7`, 4 bits): `n_layers = 2` (`max |q| == 4`; emit `m2, m3, m4`).
@@ -318,10 +318,10 @@ For each active 64-coefficient superblock, the 64 quotients `q[0..63]` are decom
    - `2 <= M_parent <= 5`: raw `M_parent` bits.
    - `M_parent >= 6`: chooses shortest among:
      - Raw: `0` (1 bit) + `M_parent` bits.
-     - Sparse position list (when `1 <= M_child <= 4`): `1` (1 bit for `M_parent < 8`) or `01` (2 bits for `M_parent >= 8`) + 2-bit `(M_child - 1)` + `M_child` indices of `ceil(log2(M_parent))` bits.
-     - Sparse $C(8,M)$ combinadic chunks (`M_parent >= 8` only): `11` (2 bits) + `ceil(M_parent / 8)` sparse $C(8,M)$ codes.
+     - Sparse position list (when `1 <= M_child <= 4`): `1` (1 bit for `M_parent < 8`) or `10` (`0x1`, 2 bits LSB-first, for `M_parent >= 8`) + 2-bit `(M_child - 1)` + `M_child` indices of `ceil(log2(M_parent))` bits.
+     - Sparse $C(8,M)$ combinadic chunks (`M_parent >= 8` only): `11` (`0x3`, 2 bits) + `ceil(M_parent / 8)` sparse $C(8,M)$ codes.
 5. **Tail Excess (`|q| >= 5`)**: Let `rem_e[0..M4-1]` be `|q[i]| - 5` for set bits of `m5`, and `E_rem = sum(rem_e)`.
-   - `E_rem` prefix: `0` + 4 bits (`E_rem < 16`), `10` + 8 bits (`E_rem < 256`), or `11` + `16` bits (`8-bit` plane) / `20` bits (`16-bit` plane).
+   - `E_rem` prefix: `0` + 4 bits (`E_rem < 16`), `10` + 8 bits (`E_rem < 256`), or `11` + `16` bits (`8-bit` plane, `E_rem < 65536`) / `20` bits (`16-bit` plane, `E_rem < 1048576`). For 16-bit planes, the encoder guarantees `E_rem < 2^20` by incrementing the superblock's shift(s) within `[0, max_shift]` whenever the initial heuristic shift would yield `E_rem >= 2^20`.
    - **Dyadic Composition**: Recursively splits `rem_e[0..m-1]` of total sum `E` into halves `half = m >> 1` and `m - half`, emitting `EL = sum(rem_e[0..half-1])` with truncated binary coding over range `[0, E]` (`E + 1` outcomes), stopping when `m <= 1` or `E == 0`.
 
 ### 5.3 1-Cycle $C(8,M)$ Combinadic Tables
@@ -329,7 +329,7 @@ For each active 64-coefficient superblock, the 64 quotients `q[0..63]` are decom
 Each 8-bit byte `m ∈ [0, 255]` with popcount `p = popcount(m)` and lexicographic rank `r ∈ [0, C(8,p) - 1]` is coded as `[popcount prefix] || [truncated binary rank]`:
 
 - **Truncated binary rank** (`p ∈ 1..7`): `b = {3, 4, 5, 6, 5, 4, 3}`, `t = {8, 4, 8, 58, 8, 4, 8}`. If `r < t`, emit `r` in `b` bits; else let `x = r + t`, emit `(x >> 1)` in `b` bits followed by `(x & 1)` in 1 bit.
-- **Sparse prefix (`sp`)**: `p=0: 0 (1b)`, `p=1: 01 (2b)`, `p=2: 011 (3b)`, `p=3: 00111 (5b)`, `p=4: 10111 (5b)`, `p=5..8: 01111 + 2b(p-5) (6b)` (all LSB-first; max codeword length 12 bits → 4,096-entry L1 decode LUT).
+- **Sparse prefix (`sp`)**: `p=0: 0 (0x00, 1b)`, `p=1: 10 (0x01, 2b)`, `p=2: 110 (0x03, 3b)`, `p=3: 11100 (0x07, 5b)`, `p=4: 11101 (0x17, 5b)`, `p=5..8: 1111 + 2b(p-5) (0x0F | ((p-5)<<4), 6b)` (all LSB-first transmission order; max codeword length 12 bits → 4,096-entry L1 decode LUT).
 - **Dense prefix (`dn`)**: `dn_pcode = {0x0B, 0x03, 0x06, 0x00, 0x01, 0x02, 0x0E, 0x13, 0x2B}` with lengths `{6, 5, 4, 2, 2, 3, 4, 5, 6}` (max codeword length 9 bits → 512-entry L1 decode LUT).
 
 ---

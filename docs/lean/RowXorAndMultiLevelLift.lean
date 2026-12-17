@@ -13,6 +13,8 @@ Verified in pure Lean 4 (`import Init` only, 0 errors, 0 warnings, 0 `sorry`, 0 
 4. Compact Zero-First `M` Combinadic Code Prefix-Free & Exact Bit-Width Bounds
    (`binom_16_0`, `binom_16_1`, `binom_16_2`, `binom_16_3`, `combinadic_width_bounds`,
     `combinadic_bit_savings`, `zeroFirst_kraft_sum`, `zeroFirst_kraft_le`, `zeroFirst_prefix_free`)
+5. 4-Point Reversible Integer Walsh–Hadamard Transform (`qnc_rwht4_1d_fwd`/`inv`)
+   (`rwht4Fwd`, `rwht4Inv`, `rwht4_left_inv`, `rwht4_right_inv`, `rwht4_bijective`)
 -/
 
 namespace Quincet.Proofs.RowXorAndMultiLevelLift
@@ -349,26 +351,29 @@ def kraftNumerator (maxLen : Nat) : List Nat → Nat
   | l :: ls => 2 ^ (maxLen - l) + kraftNumerator maxLen ls
 
 def zeroFirstPrefixLens : List Nat :=
-  [1, 2, 3, 6, 6, 6, 6, 6, 6]
+  [1, 2, 3, 5, 5, 6, 6, 6, 6]
 
 theorem zeroFirst_kraft_sum :
-    kraftNumerator 6 zeroFirstPrefixLens = 62 := by
+    kraftNumerator 6 zeroFirstPrefixLens = 64 := by
   decide
 
 theorem zeroFirst_kraft_le :
     kraftNumerator 6 zeroFirstPrefixLens ≤ 2 ^ 6 := by
   decide
 
+/-- Concrete LSB-first sparse `C(8,M)` prefix codewords matching `quincet_init`
+    in `include/quincet.h` (`p=0: 0x00/1b`, `p=1: 0x01/2b`, `p=2: 0x03/3b`,
+    `p=3: 0x07/5b`, `p=4: 0x17/5b`, `p=5..8: (0x0F | ((p-5)<<4))/6b`). -/
 def zeroFirstCodeword : Fin 9 → List Bool
   | ⟨0, _⟩ => [false]
   | ⟨1, _⟩ => [true, false]
   | ⟨2, _⟩ => [true, true, false]
-  | ⟨3, _⟩ => [true, true, true, false, false, false]
-  | ⟨4, _⟩ => [true, true, true, false, false, true]
-  | ⟨5, _⟩ => [true, true, true, false, true, false]
-  | ⟨6, _⟩ => [true, true, true, false, true, true]
-  | ⟨7, _⟩ => [true, true, true, true, false, false]
-  | ⟨8, _⟩ => [true, true, true, true, false, true]
+  | ⟨3, _⟩ => [true, true, true, false, false]
+  | ⟨4, _⟩ => [true, true, true, false, true]
+  | ⟨5, _⟩ => [true, true, true, true, false, false]
+  | ⟨6, _⟩ => [true, true, true, true, true, false]
+  | ⟨7, _⟩ => [true, true, true, true, false, true]
+  | ⟨8, _⟩ => [true, true, true, true, true, true]
 
 def isPrefixBool : List Bool → List Bool → Bool
   | [], _ => true
@@ -399,6 +404,60 @@ theorem zeroFirst_prefix_free :
   rw [hf] at ht
   cases ht
 
+/-! ## 5. 4-Point Reversible Integer Walsh–Hadamard Transform (`qnc_rwht4_1d_fwd`/`inv`) -/
+
+/-- Forward 1D 4-point reversible integer WHT matching `qnc_rwht4_1d_fwd` in `include/quincet.h`. -/
+def rwht4Fwd (x : Int × Int × Int × Int) : Int × Int × Int × Int :=
+  let (a, b, c, d) := x
+  let a1 := a + d
+  let b1 := b - c
+  let t  := Int.fdiv (a1 - b1) 2
+  let c1 := t - c
+  let d1 := t - d
+  (a1 - c1, d1, b1 + d1, c1)
+
+/-- Inverse 1D 4-point reversible integer WHT matching `qnc_rwht4_1d_inv` in `include/quincet.h`. -/
+def rwht4Inv (y : Int × Int × Int × Int) : Int × Int × Int × Int :=
+  let (a2, d1, b2, c1) := y
+  let a1 := a2 + c1
+  let b1 := b2 - d1
+  let t  := Int.fdiv (a1 - b1) 2
+  let c  := t - c1
+  let d  := t - d1
+  (a1 - d, b1 + c, c, d)
+
+theorem rwht4_left_inv (x : Int × Int × Int × Int) : rwht4Inv (rwht4Fwd x) = x := by
+  rcases x with ⟨a, b, c, d⟩
+  unfold rwht4Inv rwht4Fwd
+  dsimp only
+  have ha1 : a + d - (Int.fdiv (a + d - (b - c)) 2 - c) + (Int.fdiv (a + d - (b - c)) 2 - c) = a + d := by omega
+  have hb1 : b - c + (Int.fdiv (a + d - (b - c)) 2 - d) - (Int.fdiv (a + d - (b - c)) 2 - d) = b - c := by omega
+  rw [ha1, hb1]
+  simp only [Prod.mk.injEq]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+theorem rwht4_right_inv (y : Int × Int × Int × Int) : rwht4Fwd (rwht4Inv y) = y := by
+  rcases y with ⟨a2, d1, b2, c1⟩
+  unfold rwht4Fwd rwht4Inv
+  dsimp only
+  have ha1 : a2 + c1 - (Int.fdiv (a2 + c1 - (b2 - d1)) 2 - d1) + (Int.fdiv (a2 + c1 - (b2 - d1)) 2 - d1) = a2 + c1 := by omega
+  have hb1 : b2 - d1 + (Int.fdiv (a2 + c1 - (b2 - d1)) 2 - c1) - (Int.fdiv (a2 + c1 - (b2 - d1)) 2 - c1) = b2 - d1 := by omega
+  rw [ha1, hb1]
+  simp only [Prod.mk.injEq]
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+theorem rwht4_bijective : Bijective rwht4Fwd := by
+  constructor
+  · intro x₁ x₂ hEq
+    have h := congrArg rwht4Inv hEq
+    rw [rwht4_left_inv, rwht4_left_inv] at h
+    exact h
+  · intro y
+    exact ⟨rwht4Inv y, rwht4_right_inv y⟩
+
+#print axioms rwht4_left_inv
+#print axioms rwht4_right_inv
+#print axioms rwht4_bijective
 #print axioms nat_xor_cancel_right
 #print axioms rowXorFwd_length
 #print axioms rowXor_inv

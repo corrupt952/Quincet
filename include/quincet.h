@@ -2241,11 +2241,40 @@ static size_t qnc_encode_plane_i32(int32_t *coeffs, int max_shift, uint8_t *out)
             s4[g] = (nz[g] > 0) ? qnc_choose_shift_16(sa[g], nz[g], max_shift) : 0; int d = s4[g] - s64; diff_sum += (d < 0 ? -d : d);
         }
         int split_s = (diff_sum >= QNC_SPLIT_THRESH); int eff_s[4];
+        if (!split_s) { eff_s[0] = eff_s[1] = eff_s[2] = eff_s[3] = s64; }
+        else          { for (int g = 0; g < 4; g++) eff_s[g] = s4[g]; }
+        uint32_t q_ub = (sa[0] >> eff_s[0]) + (sa[1] >> eff_s[1]) + (sa[2] >> eff_s[2]) + (sa[3] >> eff_s[3]);
+        if (q_ub >= (1u << 20)) {
+            for (;;) {
+                uint64_t erem = 0ULL;
+                for (int g = 0; g < 4; g++) {
+                    int s = eff_s[g]; const int32_t *x = blk + g * 16;
+                    int32_t half = (s > 0) ? (1 << (s - 1)) : 0;
+                    for (int i = 0; i < 16; i++) {
+                        int32_t q = (s == 0) ? x[i] : ((x[i] + half) >> s);
+                        uint32_t aq = (uint32_t)(q < 0 ? -q : q);
+                        if (aq >= 5u) erem += (uint64_t)(aq - 5u);
+                    }
+                }
+                if (erem < (1ULL << 20)) break;
+                if (!split_s) {
+                    if (s64 >= max_shift) break;
+                    s64++;
+                    eff_s[0] = eff_s[1] = eff_s[2] = eff_s[3] = s64;
+                } else {
+                    int bumped = 0;
+                    for (int g = 0; g < 4; g++) {
+                        if (nz[g] > 0 && s4[g] < max_shift) { s4[g]++; eff_s[g] = s4[g]; bumped = 1; }
+                    }
+                    if (!bumped) break;
+                }
+            }
+        }
         if (!split_s) {
-            qnc_bw_put(&bw, 0u, 1); qnc_bw_put_delta_s(&bw, s64, s_prev); s_prev = s64; eff_s[0] = eff_s[1] = eff_s[2] = eff_s[3] = s64;
+            qnc_bw_put(&bw, 0u, 1); qnc_bw_put_delta_s(&bw, s64, s_prev); s_prev = s64;
         } else {
             qnc_bw_put(&bw, 1u, 1);
-            for (int g = 0; g < 4; g++) { qnc_bw_put_delta_s(&bw, s4[g], s_prev); s_prev = s4[g]; eff_s[g] = s4[g]; }
+            for (int g = 0; g < 4; g++) { qnc_bw_put_delta_s(&bw, s4[g], s_prev); s_prev = s4[g]; }
         }
         uint64_t mask0 = 0ULL, sign64 = 0ULL, mask_ge2 = 0ULL; uint32_t qa[64];
         for (int g = 0; g < 4; g++) {

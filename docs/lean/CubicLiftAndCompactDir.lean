@@ -17,6 +17,9 @@ Verified in pure Lean 4 (`import Init` only, 0 errors, 0 warnings, 0 `sorry`, 0 
     `osMonoid64RowXorFwd`, `osMonoid64RowXorInv`,
     `osMonoid64_rowXor_left_inv`, `osMonoid64_rowXor_right_inv`, `osMonoid64_rowXor_bijective`,
     `osMonoid64_palette_roundtrip`)
+5. 2D 8-Tap Edge-Guarded `CubicRB-3L` Lifting & `D8U16` Compact Directory Soundness
+   (`med4`, `cubic8EdgeGuarded`, `cubic8_rbLift_left_inv`, `cubic8_rbLift_right_inv`,
+    `cubic8_rbLift_bijective`, `encodeD8U16Entry`, `decodeD8U16Entry`, `d8u16_lookup_sound`)
 -/
 
 namespace Quincet.Proofs.CubicLiftAndCompactDir
@@ -185,16 +188,17 @@ theorem denseM_kraft_le :
     kraftNumerator 6 denseMPrefixLens ≤ 2 ^ 6 := by
   decide
 
-/-- Concrete prefix-free binary codewords for `M ∈ Fin 9` with lengths `[6, 5, 4, 2, 2, 3, 4, 5, 6]`:
-    `M=3,4: 2b`, `M=5: 3b`, `M=2,6: 4b`, `M=1,7: 5b`, `M=0,8: 6b`. -/
+/-- Concrete LSB-first prefix-free binary codewords for `M ∈ Fin 9` matching `dn_pcode`
+    and `dn_plen` in `include/quincet.h` (`{0x0B, 0x03, 0x06, 0x00, 0x01, 0x02, 0x0E, 0x13, 0x2B}`,
+    lengths `[6, 5, 4, 2, 2, 3, 4, 5, 6]`). -/
 def denseMCodeword : Fin 9 → List Bool
   | ⟨0, _⟩ => [true, true, false, true, false, false]
   | ⟨1, _⟩ => [true, true, false, false, false]
-  | ⟨2, _⟩ => [true, false, true, false]
+  | ⟨2, _⟩ => [false, true, true, false]
   | ⟨3, _⟩ => [false, false]
-  | ⟨4, _⟩ => [false, true]
-  | ⟨5, _⟩ => [true, false, false]
-  | ⟨6, _⟩ => [true, false, true, true]
+  | ⟨4, _⟩ => [true, false]
+  | ⟨5, _⟩ => [false, true, false]
+  | ⟨6, _⟩ => [false, true, true, true]
   | ⟨7, _⟩ => [true, true, false, false, true]
   | ⟨8, _⟩ => [true, true, false, true, false, true]
 
@@ -425,7 +429,124 @@ theorem osMonoid64_palette_roundtrip
       rows.map (Fin.castLE hk) :=
   osMonoid64_rowXor_left_inv rankMap rankInv hl (rows.map (Fin.castLE hk))
 
+/-! ## 5. 2D 8-Tap Edge-Guarded `CubicRB-3L` Predictor & `D8U16` Compact Directory Soundness -/
+
+/-- Exact 4-neighbor median fallback matching `qnc_pred_med4_i32_scalar` in `include/quincet.h`. -/
+def med4 (n s w e : Int) : Int :=
+  let mn1 := min n s
+  let mx1 := max n s
+  let mn2 := min w e
+  let mx2 := max w e
+  Int.fdiv (max mn1 mn2 + min mx1 mx2 + 1) 2
+
+/-- 2D 8-tap isotropic Deslauriers–Dubuc cubic predictor with gradient-adaptive `med4` fallback
+    matching `qnc_pred_cubic_i32_scalar` in `include/quincet.h`. -/
+def cubic8EdgeGuarded (n2 n s s2 w2 w e e2 : Int) : Int :=
+  let sumIn  := w + e + n + s
+  let sumOut := w2 + e2 + n2 + s2
+  let corr   := (sumIn - sumOut).natAbs
+  let grad   := (w - e).natAbs + (n - s).natAbs
+  if (corr : Int) > 2 * (grad : Int) + 384 then
+    med4 n s w e
+  else
+    Int.fdiv (9 * sumIn - sumOut + 16) 32
+
+/-- Predict-only Red-Black lifting step with an arbitrary 8-neighbor predictor `K`. -/
+def rbLift8Fwd {α β : Type}
+    (nbhd : β → α × α × α × α × α × α × α × α)
+    (K : Int → Int → Int → Int → Int → Int → Int → Int → Int)
+    (rb : (α → Int) × (β → Int)) : (α → Int) × (β → Int) :=
+  let (R, B) := rb
+  let B' : β → Int := fun b =>
+    let (n2, n, s, s2, w2, w, e, e2) := nbhd b
+    B b - K (R n2) (R n) (R s) (R s2) (R w2) (R w) (R e) (R e2)
+  (R, B')
+
+/-- Exact inverse of predict-only 8-neighbor Red-Black lifting. -/
+def rbLift8Inv {α β : Type}
+    (nbhd : β → α × α × α × α × α × α × α × α)
+    (K : Int → Int → Int → Int → Int → Int → Int → Int → Int)
+    (rb' : (α → Int) × (β → Int)) : (α → Int) × (β → Int) :=
+  let (R, B') := rb'
+  let B : β → Int := fun b =>
+    let (n2, n, s, s2, w2, w, e, e2) := nbhd b
+    B' b + K (R n2) (R n) (R s) (R s2) (R w2) (R w) (R e) (R e2)
+  (R, B)
+
+theorem cubic8_rbLift_left_inv {α β : Type}
+    (nbhd : β → α × α × α × α × α × α × α × α)
+    (rb : (α → Int) × (β → Int)) :
+    rbLift8Inv nbhd cubic8EdgeGuarded (rbLift8Fwd nbhd cubic8EdgeGuarded rb) = rb := by
+  rcases rb with ⟨R, B⟩
+  unfold rbLift8Inv rbLift8Fwd
+  dsimp only
+  apply Prod.ext
+  · rfl
+  · funext b
+    dsimp only
+    omega
+
+theorem cubic8_rbLift_right_inv {α β : Type}
+    (nbhd : β → α × α × α × α × α × α × α × α)
+    (rb' : (α → Int) × (β → Int)) :
+    rbLift8Fwd nbhd cubic8EdgeGuarded (rbLift8Inv nbhd cubic8EdgeGuarded rb') = rb' := by
+  rcases rb' with ⟨R, B'⟩
+  unfold rbLift8Fwd rbLift8Inv
+  dsimp only
+  apply Prod.ext
+  · rfl
+  · funext b
+    dsimp only
+    omega
+
+/-- Two-sided bijectivity of `CubicRB-3L` lifting with the exact 8-tap edge-guarded predictor. -/
+theorem cubic8_rbLift_bijective {α β : Type}
+    (nbhd : β → α × α × α × α × α × α × α × α) :
+    Bijective (rbLift8Fwd nbhd cubic8EdgeGuarded) := by
+  constructor
+  · intro x₁ x₂ hEq
+    have h := congrArg (rbLift8Inv nbhd cubic8EdgeGuarded) hEq
+    rw [cubic8_rbLift_left_inv, cubic8_rbLift_left_inv] at h
+    exact h
+  · intro y
+    exact ⟨rbLift8Inv nbhd cubic8EdgeGuarded y, cubic8_rbLift_right_inv nbhd y⟩
+
+/-- `D8U16` compact directory entry encoding (matching `QUINCET_DIR_D8U16` in `include/quincet.h`):
+    bit 15 (`0x8000`) selects an inline-solid entry from `solTbl`; otherwise bits `0..14` hold a
+    15-bit payload offset `< 32768`. -/
+def encodeD8U16Entry (isSolid : Bool) (val : Nat) : Nat :=
+  if isSolid then 32768 + val else val
+
+/-- `D8U16` O(1) entry decoder matching `qnc_lookup_tile_entry` (`QUINCET_DIR_D8U16`). -/
+def decodeD8U16Entry (solTbl : Array Nat) (e16 : Nat) : Option Nat :=
+  if e16 ≥ 32768 then
+    solTbl[e16 - 32768]?
+  else
+    some e16
+
+/-- Exact soundness of `D8U16` compact directory lookup for both inline-solid and offset entries. -/
+theorem d8u16_lookup_sound (solTbl : Array Nat) :
+    (∀ (idx : Nat) (hidx : idx < solTbl.size),
+      decodeD8U16Entry solTbl (encodeD8U16Entry true idx) = some (solTbl[idx]'hidx)) ∧
+    (∀ (off : Nat), off < 32768 →
+      decodeD8U16Entry solTbl (encodeD8U16Entry false off) = some off) := by
+  constructor
+  · intro idx hidx
+    unfold encodeD8U16Entry decodeD8U16Entry
+    have hge : 32768 + idx ≥ 32768 := by omega
+    have hsub : 32768 + idx - 32768 = idx := by omega
+    simp only [↓reduceIte, hge, hsub]
+    exact Array.getElem?_eq_getElem hidx
+  · intro off hoff
+    unfold encodeD8U16Entry decodeD8U16Entry
+    have hnot : ¬ (off ≥ 32768) := by omega
+    simp only [Bool.false_eq_true, ↓reduceIte, hnot]
+
 #print axioms rbLift_left_inv
+#print axioms cubic8_rbLift_left_inv
+#print axioms cubic8_rbLift_right_inv
+#print axioms cubic8_rbLift_bijective
+#print axioms d8u16_lookup_sound
 #print axioms rbLift_right_inv
 #print axioms rbLift_bijective
 #print axioms dd4_rbLift_left_inv
