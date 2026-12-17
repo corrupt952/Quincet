@@ -893,6 +893,208 @@ static int run_damage_suite(void) {
     return run_decoder_edge_tests();
 }
 
+static int verify_buffer_roundtrip(const char *label, const uint8_t *raw, int w, int h, int ch, int bd,
+                                   uint64_t *out_hash) {
+    size_t bpp = (size_t)ch * (size_t)(bd / 8);
+    size_t raw_bytes = (size_t)w * (size_t)h * bpp;
+    size_t cap = quincet_max_compressed_size(w, h, ch, bd);
+    uint8_t *enc = (uint8_t *)malloc(cap);
+    uint8_t *dec = (uint8_t *)malloc(raw_bytes);
+    uint8_t *comp = NULL;
+    int failed = 1;
+    if (!enc || !dec) goto done;
+
+    size_t csz = quincet_encode(raw, w, h, ch, bd, enc, cap, NULL);
+    if (csz == 0) {
+        fprintf(stderr, "FAIL stress encode: %s (%dx%d ch=%d bd=%d)\n", label, w, h, ch, bd);
+        goto done;
+    }
+    comp = (uint8_t *)malloc(csz);
+    if (!comp) goto done;
+    memcpy(comp, enc, csz);
+
+#ifdef QUINCET_CLI_DISPATCH
+    if (codec != &qnc_baseline) {
+        uint8_t *ref = (uint8_t *)malloc(cap);
+        if (!ref || qnc_baseline.encode(raw, w, h, ch, bd, ref, cap, NULL) != csz ||
+            memcmp(ref, comp, csz) != 0) {
+            fprintf(stderr, "FAIL stress stream mismatch: %s\n", label);
+            free(ref);
+            goto done;
+        }
+        free(ref);
+    }
+#endif
+
+    memset(dec, 0xA5, raw_bytes);
+    if (quincet_decode(comp, csz, dec, raw_bytes) != 0 || memcmp(raw, dec, raw_bytes) != 0) {
+        fprintf(stderr, "FAIL stress full decode: %s (%dx%d ch=%d bd=%d)\n", label, w, h, ch, bd);
+        goto done;
+    }
+
+    QuincetInfo info;
+    if (quincet_get_info(comp, csz, &info) != 0) goto done;
+    uint8_t tile[QUINCET_TILE_SIZE * QUINCET_TILE_SIZE * 4];
+    for (int ty = 0; ty < info.tiles_y; ty++) {
+        for (int tx = 0; tx < info.tiles_x; tx++) {
+            int x0 = tx * QUINCET_TILE_SIZE, y0 = ty * QUINCET_TILE_SIZE;
+            int cols = w - x0 < QUINCET_TILE_SIZE ? w - x0 : QUINCET_TILE_SIZE;
+            if (quincet_decode_tile(comp, csz, tx, ty, tile) != 0) {
+                fprintf(stderr, "FAIL stress tile rc: %s (%d,%d)\n", label, tx, ty);
+                goto done;
+            }
+            for (int y = 0; y < QUINCET_TILE_SIZE && y0 + y < h; y++) {
+                const uint8_t *ref = raw + ((size_t)(y0 + y) * (size_t)w + (size_t)x0) * bpp;
+                if (memcmp(tile + (size_t)y * QUINCET_TILE_SIZE * bpp, ref, (size_t)cols * bpp) != 0) {
+                    fprintf(stderr, "FAIL stress tile pixel: %s (%d,%d row=%d)\n", label, tx, ty, y);
+                    goto done;
+                }
+            }
+        }
+    }
+
+    /* Full-frame and partial crop checks */
+    int cw = (w > 19) ? 19 : w, chh = (h > 17) ? 17 : h;
+    int cx = (w > cw) ? (w - cw) / 2 : 0, cy = (h > chh) ? (h - chh) / 2 : 0;
+    size_t crop_bytes = (size_t)cw * (size_t)chh * bpp;
+    memset(dec, 0xA5, crop_bytes);
+    if (quincet_decode_crop(comp, csz, cx, cy, cw, chh, dec) != 0) {
+        fprintf(stderr, "FAIL stress crop rc: %s\n", label);
+        goto done;
+    }
+    for (int y = 0; y < chh; y++) {
+        const uint8_t *ref = raw + ((size_t)(cy + y) * (size_t)w + (size_t)cx) * bpp;
+        if (memcmp(ref, dec + (size_t)y * (size_t)cw * bpp, (size_t)cw * bpp) != 0) {
+            fprintf(stderr, "FAIL stress crop pixel: %s row=%d\n", label, y);
+            goto done;
+        }
+    }
+
+    if (out_hash) *out_hash ^= fnv1a64(comp, csz);
+    failed = 0;
+done:
+    free(enc); free(dec); free(comp);
+    return failed;
+}
+
+static int run_stress_edge_tests(void) {
+    uint64_t shash = 0;
+    uint16_t tile[1024];
+
+    /* 1. Gray16 sparse 17 spikes of 65535 (triggers E_rem > 2^20 at s=0) */
+    memset(tile, 0, sizeof(tile));
+    for (int g = 0; g < 4; g++) {
+        int limit = (g == 0) ? 5 : 4, placed = 0;
+        for (int dr = 0; dr < 4 && placed < limit; dr++) {
+            for (int dc = 0; dc < 4 && placed < limit; dc++) {
+                int r = dr, c = g * 4 + dc;
+                tile[r * 32 + (((r & 1) == 0) ? (2 * c + 1) : (2 * c))] = 65535u;
+                placed++;
+            }
+        }
+    }
+    if (verify_buffer_roundtrip("gray16_sparse17_spikes", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 2. Gray16 sparse 24 spikes of 65535 (max nnz<=24 with s64=0, s4=0) */
+    memset(tile, 0, sizeof(tile));
+    for (int g = 0; g < 4; g++) {
+        int placed = 0;
+        for (int dr = 0; dr < 4 && placed < 6; dr++) {
+            for (int dc = 0; dc < 4 && placed < 6; dc++) {
+                int r = dr, c = g * 4 + dc;
+                tile[r * 32 + (((r & 1) == 0) ? (2 * c + 1) : (2 * c))] = 65535u;
+                placed++;
+            }
+        }
+    }
+    if (verify_buffer_roundtrip("gray16_sparse24_spikes", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 3. Gray16 24x65535 + 1x1 (nz_tot=25, split_s=1 with 3 groups at s=0 -> E_rem > 2^20) */
+    tile[3 * 32 + 6] = 1u;
+    if (verify_buffer_roundtrip("gray16_split_s_overflow", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 4. Gray16 all 8 L1-cardinal superblocks with 24 spikes each (multi-block E_rem overflow) */
+    memset(tile, 0, sizeof(tile));
+    for (int by = 0; by < 8; by++) {
+        for (int g = 0; g < 4; g++) {
+            int placed = 0;
+            for (int dr = 0; dr < 4 && placed < 6; dr++) {
+                for (int dc = 0; dc < 4 && placed < 6; dc++) {
+                    int r = by * 4 + dr, c = g * 4 + dc;
+                    tile[r * 32 + (((r & 1) == 0) ? (2 * c + 1) : (2 * c))] = 65535u;
+                    placed++;
+                }
+            }
+        }
+    }
+    if (verify_buffer_roundtrip("gray16_all_l1_sparse24", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 5. Gray16 LL 4x4 checkerboard + L3 spikes (RWHT AC amplification + E_rem overflow in b=0) */
+    memset(tile, 0, sizeof(tile));
+    for (int rr = 0; rr < 4; rr++)
+        for (int cc = 0; cc < 4; cc++)
+            tile[(rr * 8) * 32 + (cc * 8)] = ((rr + cc) & 1) ? 65535u : 0u;
+    if (verify_buffer_roundtrip("gray16_ll_checkerboard", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+    for (int rr = 0; rr < 4; rr++)
+        for (int cc = 0; cc < 4; cc++)
+            tile[(rr * 8 + 4) * 32 + (cc * 8 + 4)] = 65535u;
+    if (verify_buffer_roundtrip("gray16_ll_plus_l3_spikes", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 6. Gray16 full checkerboard, random 16-bit, solid 0 & 65535 */
+    for (int r = 0; r < 32; r++)
+        for (int c = 0; c < 32; c++)
+            tile[r * 32 + c] = ((r + c) & 1) ? 65535u : 0u;
+    if (verify_buffer_roundtrip("gray16_checkerboard", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    g_rng = 0x51A7E16u;
+    for (int i = 0; i < 1024; i++) tile[i] = (uint16_t)(xorshift32() & 0xFFFFu);
+    if (verify_buffer_roundtrip("gray16_random16", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    memset(tile, 0, sizeof(tile));
+    if (verify_buffer_roundtrip("gray16_solid0", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+    for (int i = 0; i < 1024; i++) tile[i] = 65535u;
+    if (verify_buffer_roundtrip("gray16_solid65535", (const uint8_t *)tile, 32, 32, 1, 16, &shash)) return 1;
+
+    /* 7. Gray16 non-multiple-of-32 dimensions with extreme spikes */
+    {
+        const int g16_dims[][2] = {{1, 1}, {17, 19}, {33, 33}, {65, 49}};
+        for (size_t d = 0; d < sizeof(g16_dims) / sizeof(g16_dims[0]); d++) {
+            int w = g16_dims[d][0], h = g16_dims[d][1];
+            uint16_t *buf = (uint16_t *)calloc((size_t)w * (size_t)h, sizeof(uint16_t));
+            if (!buf) return 1;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                    buf[(size_t)y * (size_t)w + (size_t)x] = (((x + y) & 1) && ((x * 7 + y * 13) % 3 == 0)) ? 65535u : 0u;
+            int rc = verify_buffer_roundtrip("gray16_non32_spikes", (const uint8_t *)buf, w, h, 1, 16, &shash);
+            free(buf);
+            if (rc) return 1;
+        }
+    }
+
+    /* 8. RGB8 extreme FRACSL3Z stress: strongly anti-correlated even rows + full-swing odd-row spikes */
+    {
+        uint8_t rgb[1024 * 3];
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                uint8_t *px = rgb + (y * 32 + x) * 3;
+                if ((y & 1) == 0) {
+                    int g = (x * 8) & 255;
+                    int r = 255 - g;
+                    int b = (x & 1) ? 255 : 0;
+                    px[0] = (uint8_t)r; px[1] = (uint8_t)g; px[2] = (uint8_t)b;
+                } else {
+                    int sp = ((x & 1) == 0);
+                    px[0] = sp ? 255u : 0u; px[1] = sp ? 255u : 0u; px[2] = sp ? 255u : 0u;
+                }
+            }
+        }
+        if (verify_buffer_roundtrip("rgb8_fracsl3z_extreme", rgb, 32, 32, 3, 8, &shash)) return 1;
+    }
+
+    printf("PASS 16-bit overflow & extreme stress tests (stress_hash=%016llx)\n", (unsigned long long)shash);
+    return 0;
+}
+
 static int run_suite(void) {
     const int dims[][2] = {{1, 1}, {17, 19}, {32, 32}, {33, 33}, {137, 91}, {256, 256}};
     const int n_dims = (int)(sizeof(dims) / sizeof(dims[0]));
@@ -931,6 +1133,7 @@ static int run_suite(void) {
            total, total, backend, (unsigned long long)combined_hash);
     puts("PASS exact-size inputs (full, every tile, 8 crops per case)");
     if (run_large_gray8()) return 1;
+    if (run_stress_edge_tests()) return 1;
     return run_damage_suite();
 }
 
