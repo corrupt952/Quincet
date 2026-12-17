@@ -554,7 +554,47 @@ theorem comb8_rank_unrank (M : Nat) :
   · intro mask hbound hpop
     exact combUnrank_rank 8 M mask hbound hpop
 
+/-! ### Ascending-Order (`quincet_init`) `C(8, M)` Ranking (MSB-first, Exact C Match) -/
+
+/-- MSB-first (ascending integer order) combinadic rank of an `n`-bit mask with `k` set bits,
+    matching `for (int m = 0; m < 256; m++) r = cnt[popcount(m)]++;` in `quincet_init`
+    (`include/quincet.h`). -/
+def combRankAsc : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | n + 1, k, mask =>
+    if mask < 2 ^ n then
+      combRankAsc n k mask
+    else
+      binom n k + combRankAsc n (k - 1) (mask - 2 ^ n)
+
+/-- Exact inverse of `combRankAsc`: unranks `r ∈ [0, C(n, k))` in ascending integer order. -/
+def combUnrankAsc : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | n + 1, k, r =>
+    if r < binom n k then
+      combUnrankAsc n k r
+    else
+      2 ^ n + combUnrankAsc n (k - 1) (r - binom n k)
+
+/-- 1-pass ascending scan matching `quincet_init`: verifies for every `m ∈ [0, 256)` that
+    `combRankAsc 8 p m` equals the running counter `cnt[p]`, `r < C(8, p)`, and `combUnrankAsc 8 p r = m`. -/
+def checkComb8AscFrom (m : Nat) (cnt : Nat → Nat) : Nat → Bool
+  | 0 => true
+  | rem + 1 =>
+    let p := popcount 8 m
+    let r := combRankAsc 8 p m
+    let ok := decide (r = cnt p) && decide (r < binom 8 p) && decide (combUnrankAsc 8 p r = m)
+    ok && checkComb8AscFrom (m + 1) (fun q => if q == p then cnt q + 1 else cnt q) rem
+
+/-- Exhaustive verification over all 256 bytes: `combRankAsc 8 p m` equals `cnt[p]++` in `quincet_init`,
+    and `combUnrankAsc` is its exact two-sided inverse. -/
+theorem comb8_asc_matches_quincet_init :
+    checkComb8AscFrom 0 (fun _ => 0) 256 = true := by
+  decide +kernel
+
 /-! ## Axiom Audit -/
+
+#print axioms comb8_asc_matches_quincet_init
 
 #print axioms median4_annihilates_step
 #print axioms median4_step_zero_residual

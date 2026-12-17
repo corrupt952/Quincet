@@ -157,3 +157,11 @@ theorem rbLift_fwd_inv {α β : Type}
     rw [ha]
 
 end Quincet.Proofs.CosetNoiseSplit
+
+/-! ## 3. Axiom Audit (`#print axioms`) -/
+
+#print axioms Quincet.Proofs.CosetNoiseSplit.centered_reconstruct_divmod
+#print axioms Quincet.Proofs.CosetNoiseSplit.centered_residue_bounds
+#print axioms Quincet.Proofs.CosetNoiseSplit.centered_divmod_reconstruct
+#print axioms Quincet.Proofs.CosetNoiseSplit.rbLift_inv_fwd
+#print axioms Quincet.Proofs.CosetNoiseSplit.rbLift_fwd_inv

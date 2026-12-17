@@ -21,6 +21,9 @@ Verified in pure Lean 4 (`import Init` only, 0 errors, 0 warnings, 0 `sorry`, 0 
     `shear_left_inv`, `shear_right_inv`, `shearFwd_zero_slope`,
     `subbandShear_left_inv`, `subbandShear_right_inv`,
     `subbandShear_bijective`, `subbandShear_inv_bijective`)
+4. `max_q` & `Submask64` Prefix-Free Codes and 5-Layer Magnitude Peeling (`include/quincet.h`)
+   (`maxQ_kraft_sum`, `maxQ_kraft_le`, `maxQ_codeword_lengths`, `maxQ_prefix_free`,
+    `submask64_kraft_sum`, `submask64_prefix_free`, `peel5`, `unpeel5`, `peel5_left_inv`)
 -/
 
 namespace Quincet.Proofs.Submask64AndQuincunxLift
@@ -405,8 +408,92 @@ theorem subbandShear_inv_bijective (k : Int) :
   · intro q
     exact ⟨subbandShearFwd k q, subbandShear_left_inv k q⟩
 
+/-! ## 4. `max_q` & `Submask64` Prefix-Free Codes and 5-Layer Peeling (`include/quincet.h`) -/
+
+/-- Five symbols of the `max_q` magnitude-depth prefix code (`g_qnc_maxq_lut` in `include/quincet.h`). -/
+inductive MaxQSym where
+  | layer0    -- max |q| == 2: 0x0 (1 bit)
+  | ternary   -- max |q| == 1: 0x1 (2 bits)
+  | layer1    -- max |q| == 3: 0x3 (3 bits)
+  | layer2    -- max |q| == 4: 0x7 (4 bits)
+  | layer3    -- max |q| >= 5: 0xF (4 bits)
+  deriving DecidableEq, Repr
+
+def allMaxQSyms : List MaxQSym :=
+  [.layer0, .ternary, .layer1, .layer2, .layer3]
+
+def maxQPrefixLens : List Nat := [1, 2, 3, 4, 4]
+
+/-- Concrete LSB-first codewords matching `qnc_encode_q64_bits` / `g_qnc_maxq_lut`. -/
+def maxQCodeword : MaxQSym → List Bool
+  | .layer0  => [false]
+  | .ternary => [true, false]
+  | .layer1  => [true, true, false]
+  | .layer2  => [true, true, true, false]
+  | .layer3  => [true, true, true, true]
+
+def kraftNumerator (maxLen : Nat) : List Nat → Nat
+  | [] => 0
+  | l :: ls => 2 ^ (maxLen - l) + kraftNumerator maxLen ls
+
+/-- Exact Kraft sum: `1/2 + 1/4 + 1/8 + 2/16 = 16/16 = 1` (complete prefix code). -/
+theorem maxQ_kraft_sum : kraftNumerator 4 maxQPrefixLens = 16 := by
+  decide
+
+theorem maxQ_kraft_le : kraftNumerator 4 maxQPrefixLens ≤ 2 ^ 4 := by
+  decide
+
+theorem maxQ_codeword_lengths :
+    allMaxQSyms.map (fun s => (maxQCodeword s).length) = maxQPrefixLens := by
+  decide
+
+theorem maxQ_prefix_free (a b : MaxQSym) (hab : a ≠ b) :
+    List.isPrefixOf (maxQCodeword a) (maxQCodeword b) = false := by
+  cases a <;> cases b <;> first | exact absurd rfl hab | decide
+
+/-- Three modes of `Submask64` for `M_parent >= 8` (`qnc_bw_put_submask64` in `include/quincet.h`). -/
+inductive Submask64Mode where
+  | raw     -- 0   (1 bit)
+  | sparse  -- 0x1 (2 bits: 1, 0)
+  | comb8   -- 0x3 (2 bits: 1, 1)
+  deriving DecidableEq, Repr
+
+def submask64Codeword : Submask64Mode → List Bool
+  | .raw    => [false]
+  | .sparse => [true, false]
+  | .comb8  => [true, true]
+
+theorem submask64_kraft_sum : kraftNumerator 2 [1, 2, 2] = 4 := by
+  decide
+
+theorem submask64_prefix_free (a b : Submask64Mode) (hab : a ≠ b) :
+    List.isPrefixOf (submask64Codeword a) (submask64Codeword b) = false := by
+  cases a <;> cases b <;> first | exact absurd rfl hab | decide
+
+/-- 5-layer magnitude peeling matching `qnc_encode_q64_bits` (`mask0, m2, m3, m4, m5, qa - 5`). -/
+def peel5 (q : Nat) : Bool × Bool × Bool × Bool × Bool × Nat :=
+  (decide (q ≥ 1), decide (q ≥ 2), decide (q ≥ 3), decide (q ≥ 4), decide (q ≥ 5), q - 5)
+
+def unpeel5 (p : Bool × Bool × Bool × Bool × Bool × Nat) : Nat :=
+  let (m1, m2, m3, m4, m5, tail) := p
+  (if m1 then 1 else 0) + (if m2 then 1 else 0) + (if m3 then 1 else 0) +
+  (if m4 then 1 else 0) + (if m5 then 1 + tail else 0)
+
+theorem peel5_left_inv (q : Nat) : unpeel5 (peel5 q) = q := by
+  unfold unpeel5 peel5
+  dsimp only
+  by_cases h1 : q ≥ 1 <;> by_cases h2 : q ≥ 2 <;> by_cases h3 : q ≥ 3 <;>
+    by_cases h4 : q ≥ 4 <;> by_cases h5 : q ≥ 5 <;> simp [h1, h2, h3, h4, h5] <;> omega
+
 /-! ## Axiom Audit -/
 
+#print axioms maxQ_kraft_sum
+#print axioms maxQ_kraft_le
+#print axioms maxQ_codeword_lengths
+#print axioms maxQ_prefix_free
+#print axioms submask64_kraft_sum
+#print axioms submask64_prefix_free
+#print axioms peel5_left_inv
 #print axioms clamp_lower
 #print axioms clamp_upper
 #print axioms clamp_abs_le
