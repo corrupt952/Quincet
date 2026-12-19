@@ -9,7 +9,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 defaults:
@@ -273,3 +273,22 @@ jobs:
           cmake -S . -B build-dispatch -A x64 -T ClangCL -DQUINCET_CLI_DISPATCH=ON
           cmake --build build-dispatch --config Release
           ctest --test-dir build-dispatch -C Release --output-on-failure
+
+  ci-result:
+    name: CI Result
+    if: ${{ always() }}
+    needs: [static-analysis, test-unix, test-dispatch, test-cross, test-i386, test-cmake]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check all jobs passed
+        run: |
+          failing=$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"')
+          if [ -n "$failing" ]; then
+            echo "Failed jobs:"
+            echo "$failing"
+            exit 1
+          fi
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
